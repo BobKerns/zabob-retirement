@@ -1344,7 +1344,8 @@ To check it:
 - `sim allocation --by security` shows how the symbol's lots split.
 
 `symbols.ipynb` shows the symbols, one symbol's price history as a chart
-and a table, and the price check. Under the chart are the picked symbol's
+(from zero with **Show 0**, or `--zero` with `--graph`) and a table, and
+the price check. Under the chart are the picked symbol's
 latest research report, and **Fetch prices**, which runs
 `sim prices fetch` for it with the same options: an earlier **Since**
 fills in older history.

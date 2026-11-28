@@ -480,6 +480,7 @@ def test_show_gives_a_no_fetch_symbol_no_fetch_advice(late_prices: Path, add_acc
     (["--json", "--graph"], "--json prints the data alone"),
     (["--csv", "--graph-file", "x.png"], "--csv prints the data alone"),
     (["--since", "2026-01-01"], "--since limits the chart; add --graph or --graph-file"),
+    (["--zero"], "--zero sets the chart's axis; add --graph or --graph-file"),
 ])
 def test_show_refuses_options_that_would_be_ignored(qqq_prices: Path, args: list[str], message: str) -> None:
     result = _sim(qqq_prices, "show", "QQQ", *args)
@@ -505,7 +506,7 @@ def test_show_json_has_the_symbol_its_allocations_and_holders(qqq_research: Path
 
 def test_show_graph_file_draws_the_prices_since(qqq_prices: Path, tmp_path: Path) -> None:
     chart = tmp_path / "qqq.png"
-    result = _sim(qqq_prices, "show", "QQQ", "--since", "2026-09-01", "--graph-file", str(chart))
+    result = _sim(qqq_prices, "show", "QQQ", "--since", "2026-09-01", "--graph-file", str(chart), "--zero")
     assert result.exit_code == 0, result.output
     assert chart.read_bytes().startswith(b"\x89PNG")
     assert "prices: 3" not in result.output  # the chart alone, without --table

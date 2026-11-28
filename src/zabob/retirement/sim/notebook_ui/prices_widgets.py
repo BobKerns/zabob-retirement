@@ -321,25 +321,28 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
     each price's change from the one before; its latest research report; and
     a fetch of its prices, which can fill in older history (#839). Offers
     every symbol the data repo names that has prices to fetch (not CASH or
-    CD); a "From" date limits the chart and table."""
+    CD, nor one marked no_fetch); a "From" date limits the chart and table,
+    and "Show 0" starts the price axis at zero."""
     prices_dir = source.data_dir / "prices"
     table = symbols.symbol_table(source.data_dir)
-    choices = sorted(s for s in table["symbol"] if s not in registries.SYMBOL_ASSET_CLASS and ":" not in s)
+    # A symbol marked no_fetch is kept in dollars, with no prices to chart (Bob, #839).
+    marked = set(table.loc[table["no_fetch"], "symbol"])
+    choices = sorted(s for s in table["symbol"]
+                     if s not in registries.SYMBOL_ASSET_CLASS and ":" not in s and s not in marked)
     if not choices:
         out = widgets.Output()
         with out:
-            display(StyledMarkdown("_no symbols in securities.csv, allocations.csv, prices/ or any lot; "
-                                   "`sim symbol add` adds one_"))
+            display(StyledMarkdown("_no symbols with prices to chart in securities.csv, allocations.csv, "
+                                   "prices/ or any lot; `sim symbol add` adds one_"))
         return widgets.VBox([out])
     names = {s: n for s, n in zip(table["symbol"], table["name"], strict=True) if n}
-    marked = set(table.loc[table["no_fetch"], "symbol"])
     picker = widgets.Dropdown(
-        options=[((f"{s} - {names[s]}" if s in names else s) + (" (no_fetch)" if s in marked else ""), s)
-                 for s in choices],
+        options=[(f"{s} - {names[s]}" if s in names else s, s) for s in choices],
         value=symbol if symbol in choices else choices[0],
         description="Symbol:", layout=widgets.Layout(width="max-content"),
     )
     since = widgets.DatePicker(description="From:", value=None)
+    zero = widgets.Checkbox(description="Show 0 on the price axis", value=False, indent=False)
     out = widgets.Output()
     research_box = widgets.VBox()
 
@@ -350,22 +353,21 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
                                                  picker.value)]
         with out:
             if history is None or history.empty:
-                why = (f" since {start}" if start
-                       else " (marked no_fetch: a lot holding it is kept in dollars)" if picker.value in marked
-                       else "; Fetch prices below gets them")
+                why = f" since {start}" if start else "; Fetch prices below gets them"
                 display(StyledMarkdown(f"_no prices for {picker.value}{why}_"), clear=True)
                 return
             display(StyledMarkdown(f"**{picker.value}**: {len(history)} price(s), "
                                    f"{history['effective_date'].iloc[0]} to "
                                    f"{history['effective_date'].iloc[-1]}"), clear=True)
-            show_figure(price_history_figure(history, picker.value))
+            show_figure(price_history_figure(history, picker.value, zero=zero.value))
             shown = history.iloc[::-1].set_index("effective_date")
             display(shown.style.format({"price": prices.format_price, "change": _percent}, na_rep=""))
 
     picker.observe(_redraw, names="value")
     since.observe(_redraw, names="value")
+    zero.observe(_redraw, names="value")
     fetch = widgets.Accordion(children=[fetch_widget(source, lambda: picker.value, _redraw)])
     fetch.set_title(0, "Fetch prices (sim prices fetch)")
     fetch.selected_index = None
     _redraw()
-    return widgets.VBox([widgets.HBox([picker, since]), out, research_box, fetch])
+    return widgets.VBox([widgets.HBox([picker, since, zero]), out, research_box, fetch])

@@ -15699,11 +15699,18 @@ def _note_stale_prices(data: Path) -> None:
                    "see sim builder status", err=True)
 
 
-def _draw_price_history(history: pd.DataFrame, symbol: str, graph_file: Path | None) -> None:
+def _draw_price_history(history: pd.DataFrame, symbol: str, graph_file: Path | None,
+                        zero: bool = False) -> None:
     """``symbol``'s stored prices as symbols.ipynb charts them (#839)."""
     from zabob.retirement.sim.price_charts import price_history_figure
 
-    _draw_figure(price_history_figure(history, symbol), graph_file, f"prices-{symbol}-")
+    _draw_figure(price_history_figure(history, symbol, zero=zero), graph_file, f"prices-{symbol}-")
+
+
+_ZERO_OPTION = click.option(
+    "--zero", is_flag=True,
+    help="With --graph: start the price axis at 0, as symbols.ipynb's Show 0 does, so a move is "
+         "seen against the whole price.")
 
 
 @prices_group_command.command("show")
@@ -15714,9 +15721,10 @@ def _draw_price_history(history: pd.DataFrame, symbol: str, graph_file: Path | N
               default=None, help="Data repo (default: the one `sim switch` shows)")
 @_graph_options("each SYMBOL's prices as the notebook's chart", after="the tables",
                 file_note=" (the first SYMBOL's)")
+@_ZERO_OPTION
 @output.output_options
 def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_dir: Path | None,
-                        as_graph: bool, graph_file: Path | None) -> None:
+                        as_graph: bool, graph_file: Path | None, zero: bool) -> None:
     """Show the prices stored in prices/.
 
     With no SYMBOLS, one row per symbol: how many prices are stored, the first
@@ -15745,6 +15753,8 @@ def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_d
     charted = as_graph or graph_file is not None
     if charted and output.machine():
         raise click.UsageError(f"--{output.current()} prints the data alone; ask for the chart separately")
+    if zero and not charted:
+        raise click.UsageError("--zero sets the chart's axis; add --graph or --graph-file")
     if not symbols:
         if since_text:
             raise click.ClickException("--since needs a SYMBOL")
@@ -15791,7 +15801,7 @@ def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_d
                        f"`sim prices fetch {symbol}` gets them", err=True)
             continue
         if charted and len(history) and not (graph_file is not None and drawn):
-            _draw_price_history(history, symbol, graph_file)  # a file holds one chart: the first
+            _draw_price_history(history, symbol, graph_file, zero)  # a file holds one chart: the first
             drawn += 1
         if output.machine():
             histories[symbol] = history
@@ -17563,9 +17573,10 @@ def symbol_list_command(data_dir: Path | None) -> None:
 @click.option("--data-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
               default=None, help="Data repo (default: the one `sim switch` shows)")
 @_graph_options("its stored prices as symbols.ipynb's chart", after="the tables")
+@_ZERO_OPTION
 @output.output_options
 def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Path | None,
-                        as_graph: bool, graph_file: Path | None) -> None:
+                        as_graph: bool, graph_file: Path | None, zero: bool) -> None:
     """Show what the data repo says about one symbol (#839).
 
     Its name in securities.csv (and a no_fetch mark), every set of weights
@@ -17591,6 +17602,8 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
         raise click.UsageError(f"--{output.current()} prints the data alone; ask for the chart separately")
     if since_text and not charted:
         raise click.UsageError("--since limits the chart; add --graph or --graph-file")
+    if zero and not charted:
+        raise click.UsageError("--zero sets the chart's axis; add --graph or --graph-file")
     data = _resolve_data_dir(data_dir)
     if symbol is None:
         symbol = _ask_name("symbol", names.symbols(data))
@@ -17674,7 +17687,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
         if shown is None or shown.empty:
             raise click.ClickException(
                 f"no prices for {symbol}" + (f" since {since}" if since and history is not None else ""))
-        _draw_price_history(shown, symbol, graph_file)
+        _draw_price_history(shown, symbol, graph_file, zero)
 
 
 def _price_gap(data: Path, symbol: str, history: pd.DataFrame | None) -> tuple[str, date, date] | None:

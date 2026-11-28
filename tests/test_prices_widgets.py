@@ -77,7 +77,8 @@ def test_history_widget_offers_every_symbol_and_limits_by_date(
 ) -> None:
     widget = price_history_widget(test_retire_alice_scenario)
     selectors, out, research, fetch = widget.children
-    picker, since = selectors.children
+    picker, since, zero = selectors.children
+    zero.value = True  # redraws from 0; must not raise
     # ABCDX has no prices yet: offered, so Fetch can get them (#839).
     assert ("QQQ - Nasdaq 100", "QQQ") in picker.options
     assert ("ABCDX - A fund", "ABCDX") in picker.options
@@ -94,6 +95,13 @@ def test_history_widget_says_so_with_no_symbols(tmp_path: Path) -> None:
         data_dir = tmp_path
 
     assert len(price_history_widget(_Source()).children) == 1  # ty: ignore[invalid-argument-type] - a stand-in
+
+
+def test_history_figure_starts_the_axis_at_zero_when_asked(qqq_prices: Path) -> None:
+    history = prices.price_history(qqq_prices / "prices", "QQQ")
+    assert history is not None
+    assert price_history_figure(history, "QQQ").axes[0].get_ylim()[0] > 300
+    assert price_history_figure(history, "QQQ", zero=True).axes[0].get_ylim()[0] == 0
 
 
 def test_history_figure_draws_every_stored_price(qqq_prices: Path) -> None:
@@ -276,9 +284,9 @@ def test_fetch_widget_warns_of_a_no_fetch_symbol_and_goes_ahead(
     shown: list[str] = []
     monkeypatch.setattr(prices_widgets, "display", lambda item, **_: shown.append(str(getattr(item, "data", item))))
     (qqq_prices / "securities.csv").write_text("symbol,name,no_fetch\nABCDX,A fund,1\n", encoding="utf-8")
-    widget = price_history_widget(test_retire_alice_scenario, symbol="ABCDX")
-    picker = widget.children[0].children[0]
-    assert ("ABCDX - A fund (no_fetch)", "ABCDX") in picker.options
+    # Kept in dollars, it has nothing to chart: not offered (Bob, #839).
+    picker = price_history_widget(test_retire_alice_scenario).children[0].children[0]
+    assert "ABCDX" not in [value for _label, value in picker.options] and "QQQ" in picker.value
     _since, _provider, _refresh, _dry_run, go, _out = _fetch_parts(
         fetch_widget(test_retire_alice_scenario, lambda: "ABCDX", lambda: None))
     go.click()
