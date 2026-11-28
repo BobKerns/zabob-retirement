@@ -38,8 +38,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FetchResult", "PRICE_FILE_PREFIX", "PRICE_PROVIDERS", "PriceProvider", "PriceUse",
-    "YahooProvider", "check_prices", "default_since", "fetch_line", "fetch_prices", "no_fetch_warning", "format_price",
-    "known_symbols", "merge_price_rows", "month_end_closes", "price_files", "price_history",
+    "YahooProvider", "check_prices", "default_since", "fetch_line", "fetch_prices", "format_price",
+    "known_symbols", "merge_price_rows", "month_end_closes", "no_fetch_warning", "price_files", "price_history",
     "price_summary", "prices_in_use",
 ]
 

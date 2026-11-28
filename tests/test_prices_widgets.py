@@ -180,10 +180,43 @@ def test_served_url_is_the_files_route_of_the_server_serving_the_notebook(
     assert served_url(report, cwd=tmp_path / "notebooks") is None
 
 
+def test_served_url_links_the_hubs_data_repo_directly(
+    qqq_research: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hub's layout (hub_config.spawn_environment): the server's root is
+    the login's home, with the repo (and its notebooks) and the data repo
+    under it, so the resolved report path is under the root as it is."""
+    data = qqq_research.parents[3]
+    home = data.parent  # the data repo is <home>/data
+    (home / "repo" / "notebooks").mkdir(parents=True)
+    _servers(monkeypatch, home, "https://hub.example/user/alice/")
+    with ScenarioConnection(data, "retire_alice") as scenario:
+        report = research.latest_report(scenario.data_dir, "QQQ")
+    assert report is not None
+    assert served_url(report, cwd=home / "repo" / "notebooks") == (
+        f"/user/alice/files/{data.name}/research/QQQ/2026-11-02-2/report.html")
+
+
+def test_served_url_gives_no_link_under_sim_jupyter_start(
+    qqq_research: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """`sim jupyter start` serves the repo's notebooks/ alone, so a data repo
+    beside it, even linked at data/private, can't be linked: the widget
+    falls back to the path and Open in browser."""
+    repo = tmp_path / "repo"
+    (repo / "notebooks").mkdir(parents=True)
+    (repo / "data").mkdir()
+    (repo / "data" / "private").symlink_to(qqq_research.parents[3])
+    _servers(monkeypatch, repo / "notebooks", "http://localhost:8888/")
+    with ScenarioConnection(repo / "data" / "private", "retire_alice") as scenario:
+        report = research.latest_report(scenario.data_dir, "QQQ")
+    assert report is not None and served_url(report, cwd=repo / "notebooks") is None
+
+
 def test_served_url_reaches_a_data_repo_through_the_roots_symlink(
     qqq_research: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """The checkout case: the server's root is the repo, the data repo lives
+    """A server started by hand at the repo's top: the data repo lives
     elsewhere behind data/private, and ScenarioConnection resolves it, so the
     report path arrives as the symlink's target."""
     repo = tmp_path / "repo"
