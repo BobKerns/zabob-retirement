@@ -1331,9 +1331,10 @@ To check it:
   the lots holding it, with a missing allocation or price marked.
 - `sim symbol show ABCDX` shows everything about one: its name, every set
   of weights (latest first), the lots holding it, a summary of its prices
-  and its latest research report. `--graph` charts its prices. When they
-  start after the current scenario's start, it gives the
-  `sim prices fetch ABCDX --since ...` that fills in the months before.
+  and its latest research report. `--graph` charts its prices. When a lot
+  in the current scenario holds it with a quantity and its prices start
+  after the scenario's start, it gives the `sim prices fetch ABCDX --since ...`
+  that fills in the months before.
 - `sim prices show` lists the stored prices of every symbol, with the
   latest price and how far it has moved since the last month-end and
   year-end; `sim prices show ABCDX` lists one symbol's prices, and

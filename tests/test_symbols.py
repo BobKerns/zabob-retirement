@@ -432,14 +432,58 @@ def test_show_gives_name_allocations_holders_prices_and_research(
     assert "allocation: none" in held.output and "research: none; `sim symbol research AAA`" in held.output
 
 
-def test_show_says_how_to_fill_in_prices_that_start_after_the_scenario(test_data_dir: Path) -> None:
+@pytest.fixture
+def late_prices(test_data_dir: Path) -> Path:
+    """LATE's shared prices start in 2026-08, after retire_alice's 2026-05 start."""
     (test_data_dir / "prices").mkdir(exist_ok=True)
     (test_data_dir / "prices" / "security_price__LATE.csv").write_text(
         "effective_date,price\n2026-08-31,10.00\n", encoding="utf-8")
-    result = _sim(test_data_dir, "show", "LATE")
+    return test_data_dir
+
+
+def test_show_says_how_to_fill_in_prices_a_held_lot_needs(late_prices: Path, add_account_value) -> None:
+    nobody_holds = _sim(late_prices, "show", "LATE")
+    assert nobody_holds.exit_code == 0, nobody_holds.output
+    assert "start after" not in nobody_holds.output  # nothing in retire_alice needs those months
+    add_account_value("Asset_Roth_Alice", lot="late", symbol="LATE", quantity="10", opening_balance="100.00")
+    held = _sim(late_prices, "show", "LATE")
+    assert held.exit_code == 0, held.output
+    assert "the prices start after retire_alice's start (2026-05-01)" in held.output
+    assert "`sim prices fetch LATE --since 2025-12-01`" in held.output
+
+
+def test_show_gives_no_fetch_hint_where_a_scenario_has_its_own_prices(
+    late_prices: Path, add_account_value, retire_alice_csv,
+) -> None:
+    add_account_value("Asset_Roth_Alice", lot="late", symbol="LATE", quantity="10", opening_balance="100.00")
+    own = retire_alice_csv("prices")
+    own.mkdir(exist_ok=True)
+    (own / "security_price__LATE.csv").write_text("effective_date,price\n2026-05-29,9.00\n", encoding="utf-8")
+    result = _sim(late_prices, "show", "LATE")
     assert result.exit_code == 0, result.output
-    assert "the prices start after retire_alice's start (2026-05-01)" in result.output
-    assert "`sim prices fetch LATE --since 2025-12-01`" in result.output
+    assert "start after" not in result.output and "own price file in retire_alice" in result.output
+
+
+def test_show_gives_a_no_fetch_symbol_no_fetch_advice(late_prices: Path, add_account_value) -> None:
+    (late_prices / "securities.csv").write_text(
+        "symbol,name,no_fetch\nLATE,Late Fund,1\nPRIV,A private fund,1\n", encoding="utf-8")
+    add_account_value("Asset_Roth_Alice", lot="late", symbol="LATE", quantity="10", opening_balance="100.00")
+    late = _sim(late_prices, "show", "LATE")
+    assert late.exit_code == 0, late.output
+    assert "(no_fetch)" in late.output and "start after" not in late.output
+    private = _sim(late_prices, "show", "PRIV")
+    assert private.exit_code == 0, private.output
+    assert "prices: none (marked no_fetch" in private.output and "sim prices fetch" not in private.output
+
+
+@pytest.mark.parametrize("args, message", [
+    (["--json", "--graph"], "--json prints the data alone"),
+    (["--csv", "--graph-file", "x.png"], "--csv prints the data alone"),
+    (["--since", "2026-01-01"], "--since limits the chart; add --graph or --graph-file"),
+])
+def test_show_refuses_options_that_would_be_ignored(qqq_prices: Path, args: list[str], message: str) -> None:
+    result = _sim(qqq_prices, "show", "QQQ", *args)
+    assert result.exit_code == 2 and message in result.output
 
 
 def test_show_refuses_an_unknown_symbol(test_data_dir: Path) -> None:

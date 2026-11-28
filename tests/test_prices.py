@@ -433,3 +433,6 @@ def test_show_command_charts_a_symbols_prices(test_data_dir: Path, tmp_path: Pat
     assert both.exit_code == 0 and "QQQ prices" in both.output
     every = runner.invoke(main, ["sim", "prices", "show", "--graph", "--data-dir", str(test_data_dir)])
     assert every.exit_code == 1 and "--graph and --graph-file need a SYMBOL" in every.output
+    machine = runner.invoke(main, ["sim", "prices", "show", "QQQ", "--graph", "--json",
+                                   "--data-dir", str(test_data_dir)])
+    assert machine.exit_code == 2 and "--json prints the data alone" in machine.output

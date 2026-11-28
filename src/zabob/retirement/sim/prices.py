@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FetchResult", "PRICE_FILE_PREFIX", "PRICE_PROVIDERS", "PriceProvider", "PriceUse",
-    "YahooProvider", "check_prices", "default_since", "fetch_line", "fetch_prices", "format_price",
+    "YahooProvider", "check_prices", "default_since", "fetch_line", "fetch_prices", "no_fetch_warning", "format_price",
     "known_symbols", "merge_price_rows", "month_end_closes", "price_files", "price_history",
     "price_summary", "prices_in_use",
 ]
@@ -305,6 +305,13 @@ def fetch_prices(
             prices_dir.mkdir(parents=True, exist_ok=True)
             _write_price_file(path, merged)
     return results
+
+
+def no_fetch_warning(symbol: str) -> str:
+    """What a fetch of a symbol marked ``no_fetch`` says before it goes
+    ahead (#640), at the command line and in symbols.ipynb (#839)."""
+    return (f"warning: {symbol} is marked no_fetch in securities.csv; going ahead since "
+            f"you named it (sim symbol edit {symbol} --may-fetch clears the mark)")
 
 
 def fetch_line(result: FetchResult) -> str:

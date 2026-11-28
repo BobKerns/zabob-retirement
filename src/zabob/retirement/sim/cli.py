@@ -15647,8 +15647,7 @@ def _warn_no_fetch(named: Iterable[str], marked: Set[str]) -> None:
     marks it no_fetch, with a warning."""
     for symbol in named:
         if symbol in marked:
-            click.echo(f"warning: {symbol} is marked no_fetch in securities.csv; going ahead since "
-                       f"you named it (sim symbol edit {symbol} --may-fetch clears the mark)", err=True)
+            click.echo(prices.no_fetch_warning(symbol), err=True)
 
 
 def _upper(symbols: tuple[str, ...]) -> list[str]:
@@ -15744,6 +15743,8 @@ def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_d
         return "" if v is None or pd.isna(v) else f"{v * 100:+.1f}%"
 
     charted = as_graph or graph_file is not None
+    if charted and output.machine():
+        raise click.UsageError(f"--{output.current()} prints the data alone; ask for the chart separately")
     if not symbols:
         if since_text:
             raise click.ClickException("--since needs a SYMBOL")
@@ -17575,12 +17576,21 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
     --graph charts the prices, as symbols.ipynb does; `sim prices show
     SYMBOL` lists them.
 
-    When the prices start after the current scenario's start, it says so,
-    with the `sim prices fetch --since` that fills in the months before.
+    When a lot in the current scenario's lineage holds it with a quantity,
+    no scenario there has its own price file for it, and the shared prices
+    start after the scenario's start, it says so, with the `sim prices
+    fetch --since` that fills in the months before. A symbol marked
+    no_fetch gets no fetch advice. --since needs --graph, and --json or
+    --csv can't be given with it: they print the data alone.
     """
     from rich.console import Console
     from rich.table import Table
 
+    charted = as_graph or graph_file is not None
+    if charted and output.machine():
+        raise click.UsageError(f"--{output.current()} prints the data alone; ask for the chart separately")
+    if since_text and not charted:
+        raise click.UsageError("--since limits the chart; add --graph or --graph-file")
     data = _resolve_data_dir(data_dir)
     if symbol is None:
         symbol = _ask_name("symbol", names.symbols(data))
@@ -17605,7 +17615,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
     sets = symbols.allocation_sets(data, symbol)
     report = research.latest_report(data, symbol)
     history = prices.price_history(prices_dir, symbol)
-    gap = _price_gap(data, history)
+    gap = None if row.no_fetch else _price_gap(data, symbol, history)
     if output.machine():
         output.emit({
             "symbol": pd.DataFrame([{
@@ -17640,6 +17650,8 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
     console.print("held by: " + ("\n  ".join(["", *row.held_by]) if row.held_by else "no lot"))
     if symbol in registries.SYMBOL_ASSET_CLASS:
         console.print("prices: none needed")
+    elif not summary.prices and row.no_fetch:
+        console.print("prices: none (marked no_fetch: a lot holding it is kept in dollars)")
     elif not summary.prices:
         console.print(f"prices: [red]none[/red]; `sim prices fetch {symbol}` gets them")
     else:
@@ -17657,7 +17669,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
                       f"`sim prices fetch {symbol} --since {fetch_since}` fills in the months before")
     console.print(f"research: {report}" if report
                   else f"research: none; `sim symbol research {symbol}` makes a report")
-    if as_graph or graph_file is not None:
+    if charted:
         shown = history if history is None or since is None else history[history["effective_date"] >= since]
         if shown is None or shown.empty:
             raise click.ClickException(
@@ -17665,11 +17677,14 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
         _draw_price_history(shown, symbol, graph_file)
 
 
-def _price_gap(data: Path, history: pd.DataFrame | None) -> tuple[str, date, date] | None:
-    """When ``history`` starts after the current scenario's start: the
-    scenario, its start, and the ``--since`` a fetch would use for it (the
-    December before its year, as a fetch's default is); else None. No
-    current scenario, or no prices at all, is no gap."""
+def _price_gap(data: Path, symbol: str, history: pd.DataFrame | None) -> tuple[str, date, date] | None:
+    """When ``symbol``'s shared prices start after the current scenario's
+    start and that scenario needs them: the scenario, its start, and the
+    ``--since`` a fetch for it takes (the December before its year, as a
+    fetch's default is for the earliest scenario); else None. It needs them
+    when a lot along its lineage holds the symbol with a quantity and no
+    scenario along it has its own price file for it, which would replace
+    the shared one. No current scenario, or no prices at all, is no gap."""
     if history is None or history.empty:
         return None
     scenario = read_current_scenario(data)
@@ -17677,6 +17692,16 @@ def _price_gap(data: Path, history: pd.DataFrame | None) -> tuple[str, date, dat
         return None
     start_text = _scenario_start(data, scenario)
     if not start_text:
+        return None
+    scenarios_dir = data / "scenarios"
+    try:
+        lineage = [_folder_of(scenarios_dir, name) for name in load_order(scenarios_dir, scenario)]
+    except LoadError:
+        return None
+    if any(symbol in prices.price_files(folder / "prices") for folder in lineage):
+        return None
+    if not any(symbol in prices.prices_in_use(scenarios_dir, folder.name).symbols
+               for folder in lineage if folder.parent == scenarios_dir):
         return None
     # A lot is valued at the price on or before the start, its month's first day.
     start = parse_month(start_text).replace(day=1)

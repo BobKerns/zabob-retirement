@@ -151,7 +151,12 @@ def served_url(path: Path, cwd: Path | None = None) -> str | None:
     server, or ``path`` is outside its root. The server is the one whose root
     holds the kernel's working folder, the notebook's own; its URL is given
     without scheme and host, so it holds wherever the browser reaches it
-    (a hub behind a proxy)."""
+    (a hub behind a proxy).
+
+    ``path`` usually arrives resolved (``ScenarioConnection`` resolves the
+    data repo), so a data repo the root reaches only through a symlink
+    (``data/private`` in a checkout) is found by resolving the root's own
+    symlinks, two levels down, and the URL goes through the link."""
     from zabob.retirement.jupyter import server
 
     cwd = cwd or Path.cwd()
@@ -163,11 +168,45 @@ def served_url(path: Path, cwd: Path | None = None) -> str | None:
         root = found.root_dir
         if not any(_is_under(c, root) for c in _forms(cwd)):
             continue
-        for form in _forms(path):
-            if _is_under(form, root):
-                relative = form.relative_to(root).as_posix()
-                return f"{urlsplit(found.url).path.rstrip('/')}/files/{quote(relative)}"
+        relative = _served_path(path, root)
+        if relative is not None:
+            return f"{urlsplit(found.url).path.rstrip('/')}/files/{quote(relative)}"
     return None
+
+
+def _served_path(path: Path, root: Path) -> str | None:
+    """``path`` relative to ``root`` as the server names it: directly, or
+    through a symlink in ``root`` or one folder below it."""
+    for form in _forms(path):
+        if _is_under(form, root):
+            return form.relative_to(root).as_posix()
+    target = path.resolve()
+    for link in _links(root):
+        try:
+            real = link.resolve()
+        except OSError:
+            continue
+        if _is_under(target, real):
+            return (link.relative_to(root) / target.relative_to(real)).as_posix()
+    return None
+
+
+def _links(root: Path) -> list[Path]:
+    """The symlinks in ``root`` and its folders one level down."""
+    found: list[Path] = []
+    try:
+        top = list(root.iterdir())
+    except OSError:
+        return found
+    for entry in top:
+        if entry.is_symlink():
+            found.append(entry)
+        elif entry.is_dir() and not entry.name.startswith("."):
+            try:
+                found += [e for e in entry.iterdir() if e.is_symlink()]
+            except OSError:
+                continue
+    return found
 
 
 def _forms(path: Path) -> list[Path]:
@@ -219,7 +258,9 @@ def report_frame(report: Path) -> str:
     """``report`` in a sandboxed frame: its tabs are CSS, so it needs no
     scripts, and its links open in a new tab."""
     page = report.read_text(encoding="utf-8")
-    page = '<base target="_blank">' + page
+    # In the head, after the doctype: before it, the page would lay out in quirks mode.
+    base = '<base target="_blank">'
+    page = page.replace("<head>", "<head>" + base, 1) if "<head>" in page else base + page
     # In a div: IPython warns of a bare iframe, wanting its IFrame, which takes a URL.
     return ('<div><iframe sandbox="allow-popups allow-popups-to-escape-sandbox" '
             'style="width: 100%; height: 600px; border: 1px solid #ccc;" '
@@ -237,8 +278,8 @@ def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str],
     data = source.data_dir
     scenarios_dir = data / "scenarios"
     earliest = prices.prices_in_use(scenarios_dir).earliest_start if scenarios_dir.is_dir() else None
-    today = datetime.now(UTC).date()
-    since = widgets.DatePicker(description="Since:", value=prices.default_since(earliest, today))
+    since = widgets.DatePicker(description="Since:",
+                               value=prices.default_since(earliest, datetime.now(UTC).date()))
     provider = widgets.Dropdown(options=sorted(prices.PRICE_PROVIDERS), value="yahoo",
                                 description="Provider:", layout=widgets.Layout(width="max-content"))
     refresh = widgets.Checkbox(description="Refresh (overwrite stored prices)", value=False, indent=False)
@@ -253,9 +294,13 @@ def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str],
             if since.value is None:
                 display(StyledMarkdown("_pick a Since date_"))
                 return
+            if picked in prices.no_fetch_symbols(data):
+                display(StyledMarkdown(prices.no_fetch_warning(picked)))
+            # Today as of the click: a kernel can stay open for days.
             results = prices.fetch_prices(
                 data / "prices", [picked], prices.PRICE_PROVIDERS[provider.value](),
-                since=since.value, today=today, refresh=refresh.value, dry_run=dry_run.value)
+                since=since.value, today=datetime.now(UTC).date(),
+                refresh=refresh.value, dry_run=dry_run.value)
             for r in results:
                 display(StyledMarkdown(prices.fetch_line(r)))
             if dry_run.value:
@@ -287,8 +332,10 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
                                    "`sim symbol add` adds one_"))
         return widgets.VBox([out])
     names = {s: n for s, n in zip(table["symbol"], table["name"], strict=True) if n}
+    marked = set(table.loc[table["no_fetch"], "symbol"])
     picker = widgets.Dropdown(
-        options=[(f"{s} - {names[s]}" if s in names else s, s) for s in choices],
+        options=[((f"{s} - {names[s]}" if s in names else s) + (" (no_fetch)" if s in marked else ""), s)
+                 for s in choices],
         value=symbol if symbol in choices else choices[0],
         description="Symbol:", layout=widgets.Layout(width="max-content"),
     )
@@ -303,9 +350,10 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
                                                  picker.value)]
         with out:
             if history is None or history.empty:
-                display(StyledMarkdown(f"_no prices for {picker.value}"
-                                       + (f" since {start}_" if start else "; Fetch below gets them_")),
-                        clear=True)
+                why = (f" since {start}" if start
+                       else " (marked no_fetch: a lot holding it is kept in dollars)" if picker.value in marked
+                       else "; Fetch prices below gets them")
+                display(StyledMarkdown(f"_no prices for {picker.value}{why}_"), clear=True)
                 return
             display(StyledMarkdown(f"**{picker.value}**: {len(history)} price(s), "
                                    f"{history['effective_date'].iloc[0]} to "

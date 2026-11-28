@@ -29,7 +29,7 @@ from zabob.retirement.sim.notebook_ui.prices_widgets import (
     symbol_table_view,
     symbol_table_widget,
 )
-from zabob.retirement.sim import prices
+from zabob.retirement.sim import prices, research
 
 def test_check_view_puts_the_flagged_lots_first(
     priced_lots: None, test_data_dir: Path, load_test_copy,
@@ -180,15 +180,22 @@ def test_served_url_is_the_files_route_of_the_server_serving_the_notebook(
     assert served_url(report, cwd=tmp_path / "notebooks") is None
 
 
-def test_served_url_reaches_through_a_symlinked_data_repo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    real = tmp_path / "elsewhere" / "research" / "QQQ" / "d"
-    real.mkdir(parents=True)
-    (real / "report.html").write_text("<html></html>", encoding="utf-8")
-    (tmp_path / "repo" / "notebooks").mkdir(parents=True)
-    (tmp_path / "repo" / "data").symlink_to(tmp_path / "elsewhere")
-    _servers(monkeypatch, tmp_path / "repo", "http://localhost:8888/")
-    report = tmp_path / "repo" / "data" / "research" / "QQQ" / "d" / "report.html"
-    assert served_url(report, cwd=tmp_path / "repo" / "notebooks") == "/files/data/research/QQQ/d/report.html"
+def test_served_url_reaches_a_data_repo_through_the_roots_symlink(
+    qqq_research: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The checkout case: the server's root is the repo, the data repo lives
+    elsewhere behind data/private, and ScenarioConnection resolves it, so the
+    report path arrives as the symlink's target."""
+    repo = tmp_path / "repo"
+    (repo / "notebooks").mkdir(parents=True)
+    (repo / "data").mkdir()
+    (repo / "data" / "private").symlink_to(qqq_research.parents[3])
+    _servers(monkeypatch, repo, "http://localhost:8888/")
+    with ScenarioConnection(repo / "data" / "private", "retire_alice") as scenario:
+        report = research.latest_report(scenario.data_dir, "QQQ")
+    assert report is not None and repo not in report.parents  # resolved, as the widget gets it
+    assert served_url(report, cwd=repo / "notebooks") == (
+        "/files/data/private/research/QQQ/2026-11-02-2/report.html")
 
 
 def test_research_widget_links_where_served_and_offers_a_button_elsewhere(
@@ -220,3 +227,27 @@ def test_report_frame_is_sandboxed_and_opens_links_in_a_new_tab(qqq_research: Pa
     assert frame.startswith('<div><iframe sandbox="allow-popups allow-popups-to-escape-sandbox"')
     assert "allow-scripts" not in frame
     assert "&lt;base target=&quot;_blank&quot;&gt;" in frame and "QQQ 2026-11-02-2" in frame
+
+
+def test_report_frame_keeps_the_doctype_first(qqq_research: Path) -> None:
+    qqq_research.write_text('<!doctype html>\n<html><head><meta charset="utf-8"></head><body>x</body></html>',
+                            encoding="utf-8")
+    frame = report_frame(qqq_research)
+    assert 'srcdoc="&lt;!doctype html&gt;\n&lt;html&gt;&lt;head&gt;&lt;base target=&quot;_blank&quot;&gt;' in frame
+
+
+def test_fetch_widget_warns_of_a_no_fetch_symbol_and_goes_ahead(
+    fake_provider: None, qqq_prices: Path, test_retire_alice_scenario: ScenarioConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shown: list[str] = []
+    monkeypatch.setattr(prices_widgets, "display", lambda item, **_: shown.append(str(getattr(item, "data", item))))
+    (qqq_prices / "securities.csv").write_text("symbol,name,no_fetch\nABCDX,A fund,1\n", encoding="utf-8")
+    widget = price_history_widget(test_retire_alice_scenario, symbol="ABCDX")
+    picker = widget.children[0].children[0]
+    assert ("ABCDX - A fund (no_fetch)", "ABCDX") in picker.options
+    _since, _provider, _refresh, _dry_run, go, _out = _fetch_parts(
+        fetch_widget(test_retire_alice_scenario, lambda: "ABCDX", lambda: None))
+    go.click()
+    assert any("ABCDX is marked no_fetch" in line for line in shown)
+    assert (qqq_prices / "prices" / "security_price__ABCDX.csv").exists()
