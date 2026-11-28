@@ -267,6 +267,30 @@ def test_builder_status_says_what_a_stop_waits_for(
     assert "builder: stopping, pid 4321, waiting for the research to finish" in result.output
 
 
+
+def test_an_idle_builder_says_it_is_researching(
+    builder_dir: Path, test_data_dir: Path, repo_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#860: "idle" is about scenario builds; a research under way is named instead."""
+    import json
+
+    from zabob.retirement.sim import builder, cli
+
+    paths = builder.BuilderPaths.for_data(test_data_dir)
+    paths.dir.mkdir(parents=True, exist_ok=True)
+    paths.config.write_text(json.dumps({"data_dir": str(test_data_dir), "code_dir": str(repo_root)}),
+                            encoding="utf-8")
+    paths.status.write_text(json.dumps({"pid": 4321, "state": "idle"}), encoding="utf-8")
+    monkeypatch.setattr(builder, "daemon_alive", lambda _paths: True)
+    monkeypatch.setattr(cli, "_builder_underway", lambda _data: {"researching": "analysis-research.lock"})
+    result = CliRunner().invoke(main, ["sim", "builder", "status", "--data-dir", str(test_data_dir)])
+    assert result.exit_code == 0, result.output
+    assert "builder: researching, pid 4321" in result.output
+    found = json.loads(CliRunner().invoke(
+        main, ["sim", "builder", "status", "--data-dir", str(test_data_dir), "--json"]).stdout)
+    assert found["underway"] == ["researching"]
+
+
 def test_builder_status_as_json(builder_dir: Path, test_data_dir: Path, repo_root: Path) -> None:
     """#682: what the builder is doing as fields, and its jobs as rows."""
     import json

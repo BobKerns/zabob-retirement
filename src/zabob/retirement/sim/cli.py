@@ -23703,6 +23703,8 @@ def builder_status(data_dir: Path | None) -> None:
         output.note(f"behind: {behind.describe()} (git pull, on {behind.branch}, to build with it)")
     status = builder.read_status(paths)
     alive = builder.daemon_alive(paths)
+    # "idle" is about scenario builds; a fetch, roll or research may run meanwhile (#860).
+    underway = list(_builder_underway(resolved))
     if alive:
         if current := status.get("current"):
             jobs.add(job=current.get("job") or current["scenario"], state="building",
@@ -23721,9 +23723,15 @@ def builder_status(data_dir: Path | None) -> None:
             behind=behind.describe() if behind else None, running=alive,
             state=status.get("state", "running") if alive else "not running",
             pid=status.get("pid") if alive else None,
-            awaiting=status.get("awaiting") if alive else None, **schedules, log=str(paths.log_dir))
+            awaiting=status.get("awaiting") if alive else None, underway=underway,
+            **schedules, log=str(paths.log_dir))
         return
-    state = f"{status.get('state', 'running')}, pid {status.get('pid')}" if alive else "not running"
+    doing = status.get("state", "running")
+    if underway and doing in ("idle", "running"):
+        doing = " and ".join(underway)
+    elif underway and doing == "building":
+        doing = " and ".join([doing, *underway])
+    state = f"{doing}, pid {status.get('pid')}" if alive else "not running"
     if alive and status.get("awaiting"):
         # On Windows a stop waits for a running fetch, roll or research (#860).
         state += f", waiting for the {status['awaiting']} to finish"
@@ -23761,6 +23769,21 @@ def _refuse_elsewhere(data_dir: Path, config: dict[str, Any], what: str, *, quie
     raise click.ClickException(said)
 
 
+def _builder_underway(data: Path) -> dict[str, str]:
+    """What runs now (#860), the builder's child or one started by hand,
+    each found by the lock it holds while it does: what it is doing, and
+    its lock file."""
+    from zabob.retirement.sim import price_schedule, research_schedule, roll_schedule
+
+    try:
+        top = price_schedule._top(data)
+    except price_schedule.PriceScheduleError:
+        return {}
+    locks = {"fetching prices": price_schedule.LOCK_FILE, "rolling": roll_schedule.LOCK_FILE,
+             "researching": research_schedule.LOCK_FILE}
+    return {what: lock for what, lock in locks.items() if price_schedule.lock_held(top, lock)}
+
+
 def _builder_schedules(config: dict[str, Any], data: Path) -> dict[str, list[str]]:
     """``builder status``'s lines on fetching prices, rolling and research,
     by schedule."""
@@ -23781,15 +23804,10 @@ def _builder_schedules(config: dict[str, Any], data: Path) -> dict[str, list[str
                            *waiting("a fetch", price_schedule)],
                 "roll": [f"roll: by {other}'s builder", *waiting("a roll", roll_schedule)],
                 "research": [f"research: by {other}'s builder", *waiting("research", research_schedule)]}
-    # What runs now (#860): each holds its lock while it does, the builder's
-    # child or one started by hand.
-    try:
-        top = price_schedule._top(data)
-    except price_schedule.PriceScheduleError:
-        top = None
+    running = _builder_underway(data)
 
     def underway(lock: str) -> bool:
-        return top is not None and price_schedule.lock_held(top, lock)
+        return lock in running.values()
 
     if price_schedule.enabled(config):
         prices = [*(["prices: fetching now"] if underway(price_schedule.LOCK_FILE) else []),
