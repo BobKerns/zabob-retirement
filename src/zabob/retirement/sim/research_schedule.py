@@ -610,6 +610,8 @@ def research(
                 _update_state(top, pending=_settle(top))
                 return ResearchOutcome(["no symbol is due for research"])
             lines = [f"researching {chosen}"]
+            # For `sim builder status` (#860), while this run holds the lock.
+            _update_state(top, running={"symbol": chosen, "at": now.timestamp(), "pid": os.getpid()})
             # Unknown on main and in the checkout too: a lot added there meanwhile keeps it off.
             new = bool(symbols.unknown(data, {chosen})) and bool(symbols.unknown(data_dir, {chosen}))
             failing: dict[str, Any] = dict(state.get("failing") or {})
@@ -655,6 +657,8 @@ def research(
             if symbol is not None:
                 _record_failure(top, symbol, f"{type(exc).__name__}: {exc}", now)
             raise
+        finally:
+            _update_state(top, running=None)
     return ResearchOutcome(lines, chosen, done.commit)
 
 
@@ -752,9 +756,10 @@ def _drop_stale_marks(top: Path, worktree: Path, data_dir: Path) -> tuple[str, l
 
 
 def describe(state: dict[str, Any], data_dir: Path, now: datetime, *,
-             claude: str | None = None) -> list[str]:
+             claude: str | None = None, underway: bool = False) -> list[str]:
     """``sim builder status``'s lines about research; ``claude`` is where
-    ``sim builder install`` found Claude Code."""
+    ``sim builder install`` found Claude Code, and ``underway`` whether a
+    research run holds the lock now (#860)."""
     from zabob.retirement.sim import research as research_mod
 
     def when(stamp: float | None) -> str:
@@ -766,6 +771,10 @@ def describe(state: dict[str, Any], data_dir: Path, now: datetime, *,
         return f"${value:.2f}" if value is not None else "cost not reported"
 
     lines = []
+    if underway:
+        running = state.get("running") or {}
+        lines.append(f"research: researching {running['symbol']} since {when(running.get('at'))}"
+                     if running.get("symbol") else "research: a run is under way")
     last = state.get("last") or {}
     if last:
         what = {"weights": "wrote new weights", "researched": "weights unchanged or none",
@@ -782,7 +791,8 @@ def describe(state: dict[str, Any], data_dir: Path, now: datetime, *,
     start = datetime.combine(now.astimezone(MARKET).date(), START, MARKET).astimezone()
     following = due_symbols(data_dir, state, now)
     if waiting := queued(state):
-        lines.append(f"research queued: {', '.join(waiting)} (next, ahead of the schedule)")
+        after = "after the run under way" if underway else "next"
+        lines.append(f"research queued: {', '.join(waiting)} ({after}, ahead of the schedule)")
     if following:
         lines.append(f"research next: {following[0]} ({len(following)} due; daily from "
                      f"{start:%H:%M} local time)")

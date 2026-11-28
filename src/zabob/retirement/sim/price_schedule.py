@@ -286,6 +286,24 @@ def locked_file(top: Path, name: str) -> Generator[bool]:
         os.close(fd)
 
 
+def lock_held(top: Path, name: str) -> bool:
+    """Whether another process holds ``name``'s lock (#860): a fetch, roll
+    or research under way, which ``sim builder status`` says. Probed with a
+    shared lock, given back at once, so a run starting just then is refused
+    only for that instant."""
+    try:
+        fd = os.open(_common_dir(top) / name, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        flock.lock(fd, shared=True, block=False)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 # -- fetching ----------------------------------------------------------------------------
 
 

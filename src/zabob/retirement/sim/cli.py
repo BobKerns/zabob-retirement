@@ -23720,9 +23720,13 @@ def builder_status(data_dir: Path | None) -> None:
             disabled=reason if trees is None else None,
             behind=behind.describe() if behind else None, running=alive,
             state=status.get("state", "running") if alive else "not running",
-            pid=status.get("pid") if alive else None, **schedules, log=str(paths.log_dir))
+            pid=status.get("pid") if alive else None,
+            awaiting=status.get("awaiting") if alive else None, **schedules, log=str(paths.log_dir))
         return
     state = f"{status.get('state', 'running')}, pid {status.get('pid')}" if alive else "not running"
+    if alive and status.get("awaiting"):
+        # On Windows a stop waits for a running fetch, roll or research (#860).
+        state += f", waiting for the {status['awaiting']} to finish"
     click.echo(f"builder: {state}")
     if alive:
         for job in jobs.rows:
@@ -23777,21 +23781,34 @@ def _builder_schedules(config: dict[str, Any], data: Path) -> dict[str, list[str
                            *waiting("a fetch", price_schedule)],
                 "roll": [f"roll: by {other}'s builder", *waiting("a roll", roll_schedule)],
                 "research": [f"research: by {other}'s builder", *waiting("research", research_schedule)]}
+    # What runs now (#860): each holds its lock while it does, the builder's
+    # child or one started by hand.
+    try:
+        top = price_schedule._top(data)
+    except price_schedule.PriceScheduleError:
+        top = None
+
+    def underway(lock: str) -> bool:
+        return top is not None and price_schedule.lock_held(top, lock)
+
     if price_schedule.enabled(config):
-        prices = list(price_schedule.describe(price_schedule.read_state(data), datetime.now(UTC)))
+        prices = [*(["prices: fetching now"] if underway(price_schedule.LOCK_FILE) else []),
+                  *price_schedule.describe(price_schedule.read_state(data), datetime.now(UTC))]
     elif price_schedule.switched_off():
         prices = [f"prices: not fetched ({price_schedule.SWITCH_ENV}=off)"]
     else:
         prices = ["prices: not fetched (sim builder install --prices to start)"]
     if roll_schedule.enabled(config):
-        roll = list(roll_schedule.describe(roll_schedule.read_state(data), config, data))
+        roll = [*(["roll: rolling now"] if underway(roll_schedule.LOCK_FILE) else []),
+                *roll_schedule.describe(roll_schedule.read_state(data), config, data)]
     elif roll_schedule.switched_off():
         roll = [f"roll: off ({roll_schedule.SWITCH_ENV}=off)"]
     else:
         roll = ["roll: off (sim builder install --roll to start)"]
     if research_schedule.enabled(config):
-        research = list(research_schedule.describe(research_schedule.read_state(data), data,
-                                                   datetime.now(UTC), claude=config.get("claude")))
+        research = list(research_schedule.describe(
+            research_schedule.read_state(data), data, datetime.now(UTC), claude=config.get("claude"),
+            underway=underway(research_schedule.LOCK_FILE)))
     elif research_schedule.switched_off():
         research = [f"research: off ({research_schedule.SWITCH_ENV}=off)"]
     else:

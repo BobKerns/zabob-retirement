@@ -754,6 +754,7 @@ class _Daemon:
         self.reason: str | None = None
         self.started_trees: tuple[str, ...] | None = None
         self.stopping = False
+        self.awaiting: str | None = None  # the child a stop waits for (#860)
         self.restart = False
         # A scheduled price fetch in progress (#560), its log copier, when
         # prices were last looked at, and when a fetch last ended: none
@@ -823,6 +824,7 @@ class _Daemon:
             "pid": os.getpid(), "state": self.state, "reason": self.reason,
             "current": current, "queue": self.queue, "waiting": self.waiting,
             "failed": self.failed, "cancelled": self.cancelled, "held": self.held,
+            "awaiting": self.awaiting,
             "updated": time.time(),
         })
 
@@ -980,7 +982,10 @@ class _Daemon:
                                       ("research", self.researcher, self.research_reader)):
             if process is not None and process.poll() is None:
                 self.log(f"waiting for the {what} to finish before stopping")
+                self.awaiting = what
+                self.write_status()
                 code = process.wait()
+                self.awaiting = None
                 if reader is not None:
                     reader.join(timeout=5)  # its last lines land before ours
                 release_tree(process)

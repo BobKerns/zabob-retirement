@@ -246,6 +246,27 @@ def test_the_log_as_json_gives_each_record_newest_first(builder_dir: Path, test_
     assert follow.exit_code == 2 and "--follow waits for more" in follow.output
 
 
+
+def test_builder_status_says_what_a_stop_waits_for(
+    builder_dir: Path, test_data_dir: Path, repo_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#860: on Windows a stop waits for a running research; status says so."""
+    import json
+
+    from zabob.retirement.sim import builder
+
+    paths = builder.BuilderPaths.for_data(test_data_dir)
+    paths.dir.mkdir(parents=True, exist_ok=True)
+    paths.config.write_text(json.dumps({"data_dir": str(test_data_dir), "code_dir": str(repo_root)}),
+                            encoding="utf-8")
+    paths.status.write_text(json.dumps({"pid": 4321, "state": "stopping", "awaiting": "research"}),
+                            encoding="utf-8")
+    monkeypatch.setattr(builder, "daemon_alive", lambda _paths: True)
+    result = CliRunner().invoke(main, ["sim", "builder", "status", "--data-dir", str(test_data_dir)])
+    assert result.exit_code == 0, result.output
+    assert "builder: stopping, pid 4321, waiting for the research to finish" in result.output
+
+
 def test_builder_status_as_json(builder_dir: Path, test_data_dir: Path, repo_root: Path) -> None:
     """#682: what the builder is doing as fields, and its jobs as rows."""
     import json
