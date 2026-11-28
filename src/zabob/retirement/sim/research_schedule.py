@@ -52,7 +52,9 @@ The state shared by the data repo's worktrees is in git's common directory:
 from __future__ import annotations
 
 import contextlib
+import csv
 import functools
+import io
 import os
 import subprocess
 import tempfile
@@ -153,6 +155,17 @@ def _dequeue(top: Path, symbol: str) -> None:
         state["queued"] = [q for q in state.get("queued") or [] if q.get("symbol") != symbol]
 
     price_schedule.modify_state_file(top, STATE_FILE, STATE_LOCK_FILE, drop)
+
+
+def _record_failure(top: Path, symbol: str, why: str, now: datetime) -> None:
+    """Note ``symbol``'s research as failed, as a failed run is."""
+    def note(state: dict[str, Any]) -> None:
+        failing = dict(state.get("failing") or {})
+        first = (failing.get(symbol) or {}).get("since", now.timestamp())
+        failing[symbol] = {"error": why, "at": now.timestamp(), "since": first}
+        state["failing"] = failing
+
+    price_schedule.modify_state_file(top, STATE_FILE, STATE_LOCK_FILE, note)
 
 
 def _locked(top: Path) -> contextlib.AbstractContextManager[bool]:
@@ -304,16 +317,17 @@ def apply_weights(data_dir: Path, symbol: str, bundle: Path, *, today: date | No
     company's bundle, or one whose weights can't be read, writes no weights.
     A ``new`` symbol, one the data repo didn't know (``symbols.unknown``),
     is marked ``no_auto`` (#852): researched once on request, not monthly."""
-    from zabob.retirement.sim import prices, research, symbols
+    from zabob.retirement.sim import research, symbols
 
     # Bob: a name the research finds fills a blank or missing one, fund or company.
     named = []
     title = research.tear_sheet_title(bundle, symbol, symbol)
-    if symbols.fill_names(data_dir, {symbol: title} if title else {}, {symbol} if new else set()) \
-            and title:
+    filled, marked = symbols.name_and_mark(data_dir, {symbol: title} if title else {},
+                                           {symbol} if new else set())
+    if filled:
         named = [f"{symbol}: named {title!r} in securities.csv"]
     if new:
-        named.append(prices.no_auto_note(symbol))
+        named.extend(symbols.marked_lines({symbol}, marked))
     try:
         allocation = research.read_allocation(bundle, symbol)
     except research.ResearchError as exc:
@@ -589,50 +603,58 @@ def research(
         if symbol is not None:
             # Tried, whatever comes of it: a failure is recorded, not tried again and again.
             _dequeue(top, symbol)
-        data = _prepare(top, worktree, rel)
-        chosen = symbol or next(iter(due_symbols(data, state, now)), None)
-        if chosen is None:
-            _update_state(top, pending=_settle(top))
-            return ResearchOutcome(["no symbol is due for research"])
-        lines = [f"researching {chosen}"]
-        new = bool(symbols.unknown(data, {chosen}))
-        failing: dict[str, Any] = dict(state.get("failing") or {})
-        with tempfile.TemporaryDirectory(prefix=f"research-{chosen}-") as tmp:
-            work = Path(tmp)
-            try:
-                report = runner(chosen, work, data, progress)
-            except Exception as exc:  # noqa: BLE001 - any failure is the symbol's, recorded below
-                report = RunReport(False, f"{type(exc).__name__}: {exc}")
-            kept = [p for p in work.iterdir() if p.is_file() and p.suffix.lower() in research_mod.KEPT_SUFFIXES]
-            costs = [c for c in state.get("costs") or [] if now.timestamp() - c[0] < COST_DAYS * 86400]
-            if report.cost_usd is not None:
-                costs.append([now.timestamp(), report.cost_usd])
-            last = {"symbol": chosen, "at": now.timestamp(), "seconds": report.seconds,
-                    "cost": report.cost_usd}
-            if not report.ok or not kept:
-                why = (research_mod.failed_because(report.message, report.denied, report.tool_errors)
-                       if not report.ok else research_mod.nothing_written(report.denied, report.tool_errors,
-                                                                               report.message))
-                first = (failing.get(chosen) or {}).get("since", now.timestamp())
-                failing[chosen] = {"error": why, "at": now.timestamp(), "since": first}
-                _update_state(top, failing=failing, costs=costs, pending=_settle(top),
-                              last={**last, "outcome": "failed", "why": why})
-                return ResearchOutcome([*lines, f"{chosen}: research failed: {why}"], chosen)
-            failing.pop(chosen, None)
-            bundle = research_mod.bundle_dir(data, chosen, now.astimezone(MARKET).date())
-            research_mod.keep_bundle(work, bundle)
-        with contextlib.suppress(research_mod.ResearchError, OSError):
-            research_mod.write_page(bundle, chosen)
-        applied = apply_weights(data, chosen, bundle, today=now.astimezone(MARKET).date(), new=new)
-        lines.extend(applied.lines)
-        done = commit_research(data, bundle, chosen, builder=True)
-        if done.commit is not None:
-            _git(top, "update-ref", _RESEARCH_REF, done.commit, check=True)
-            lines.append(f"committed {done.subject} on {RESEARCH_BRANCH} ({done.commit[:10]})")
-        elif done.why:
-            lines.append(f"not committed: {done.why}")
-        _update_state(top, failing=failing, costs=costs, pending=_settle(top), waiting=None,
-                      last={**last, "outcome": "weights" if applied.wrote else "researched"})
+        try:
+            data = _prepare(top, worktree, rel)
+            chosen = symbol or next(iter(due_symbols(data, state, now)), None)
+            if chosen is None:
+                _update_state(top, pending=_settle(top))
+                return ResearchOutcome(["no symbol is due for research"])
+            lines = [f"researching {chosen}"]
+            # Unknown on main and in the checkout too: a lot added there meanwhile keeps it off.
+            new = bool(symbols.unknown(data, {chosen})) and bool(symbols.unknown(data_dir, {chosen}))
+            failing: dict[str, Any] = dict(state.get("failing") or {})
+            with tempfile.TemporaryDirectory(prefix=f"research-{chosen}-") as tmp:
+                work = Path(tmp)
+                try:
+                    report = runner(chosen, work, data, progress)
+                except Exception as exc:  # noqa: BLE001 - any failure is the symbol's, recorded below
+                    report = RunReport(False, f"{type(exc).__name__}: {exc}")
+                kept = [p for p in work.iterdir() if p.is_file() and p.suffix.lower() in research_mod.KEPT_SUFFIXES]
+                costs = [c for c in state.get("costs") or [] if now.timestamp() - c[0] < COST_DAYS * 86400]
+                if report.cost_usd is not None:
+                    costs.append([now.timestamp(), report.cost_usd])
+                last = {"symbol": chosen, "at": now.timestamp(), "seconds": report.seconds,
+                        "cost": report.cost_usd}
+                if not report.ok or not kept:
+                    why = (research_mod.failed_because(report.message, report.denied, report.tool_errors)
+                           if not report.ok else research_mod.nothing_written(report.denied, report.tool_errors,
+                                                                                   report.message))
+                    first = (failing.get(chosen) or {}).get("since", now.timestamp())
+                    failing[chosen] = {"error": why, "at": now.timestamp(), "since": first}
+                    _update_state(top, failing=failing, costs=costs, pending=_settle(top),
+                                  last={**last, "outcome": "failed", "why": why})
+                    return ResearchOutcome([*lines, f"{chosen}: research failed: {why}"], chosen)
+                failing.pop(chosen, None)
+                bundle = research_mod.bundle_dir(data, chosen, now.astimezone(MARKET).date())
+                research_mod.keep_bundle(work, bundle)
+            with contextlib.suppress(research_mod.ResearchError, OSError):
+                research_mod.write_page(bundle, chosen)
+            applied = apply_weights(data, chosen, bundle, today=now.astimezone(MARKET).date(), new=new)
+            lines.extend(applied.lines)
+            done = commit_research(data, bundle, chosen, builder=True)
+            if done.commit is not None:
+                _git(top, "update-ref", _RESEARCH_REF, done.commit, check=True)
+                lines.append(f"committed {done.subject} on {RESEARCH_BRANCH} ({done.commit[:10]})")
+            elif done.why:
+                lines.append(f"not committed: {done.why}")
+            _update_state(top, failing=failing, costs=costs, pending=_settle(top), waiting=None,
+                          last={**last, "outcome": "weights" if applied.wrote else "researched"})
+        except Exception as exc:
+            # #852: a request taken off the queue isn't lost without a word:
+            # the watcher in symbols.ipynb, and `sim builder status`, see it failed.
+            if symbol is not None:
+                _record_failure(top, symbol, f"{type(exc).__name__}: {exc}", now)
+            raise
     return ResearchOutcome(lines, chosen, done.commit)
 
 
@@ -670,17 +692,60 @@ def merge_pending(data_dir: Path, worktree: Path) -> list[str]:
         if pending is None:
             return []
     why = price_schedule._why_not(top)
+    lines: list[str] = []
     if why is None:
+        kept = _drop_stale_marks(top, worktree, data_dir)
+        if kept is not None:
+            pending, lines = kept
         done = _git(top, "-c", "commit.gpgsign=false", "merge", "--no-ff", "-q",
                     "-m", f"Merge new research from {RESEARCH_BRANCH}", pending)
         if done.returncode == 0:
             _update_state(top, pending=None, waiting=None, merged=clock.time())
-            return [f"merged new research into {price_schedule.DATA_BRANCH}", price_schedule._push(top)]
+            return [*lines, f"merged new research into {price_schedule.DATA_BRANCH}", price_schedule._push(top)]
         _git(top, "merge", "--abort")
         said = (done.stderr or done.stdout).strip().splitlines()
         why = said[0] if said else "git merge failed"
     _update_state(top, waiting=why)
     return []
+
+
+def _marked_on(top: Path, ref: str, rel: str) -> set[str]:
+    """The symbols ``ref``'s ``securities.csv`` marks ``no_auto``."""
+    text = _git(top, "show", f"{ref}:{_prefix(rel)}securities.csv").stdout
+    return {s for row in csv.DictReader(io.StringIO(text))
+            if (s := (row.get("symbol") or "").strip()) and (row.get("no_auto") or "").strip() == "1"}
+
+
+def _drop_stale_marks(top: Path, worktree: Path, data_dir: Path) -> tuple[str, list[str]] | None:
+    """#852: a ``no_auto`` mark the research wrote for a symbol ``main`` has
+    named since (a lot added, ``sim symbol add``, while it ran or waited to
+    merge) is dropped on ``builder/research`` before the merge, so a symbol
+    kept doesn't come back marked. ``data_dir`` is ``main``, checked out and
+    clean. Returns the branch's new tip and a line for the log, or None when
+    there is nothing to drop."""
+    from zabob.retirement.sim import symbols
+
+    rel = str(data_dir.resolve().relative_to(top.resolve()))
+    added = _marked_on(top, _RESEARCH_REF, rel) - _marked_on(top, _MAIN_REF, rel)
+    stale = sorted(s for s in added if not symbols.unknown(data_dir, {s}))
+    if not stale:
+        return None
+    with _locked(top) as mine:
+        if not mine:
+            return None  # a research is running; the next merge looks again
+        price_schedule.ensure_worktree(top, worktree)
+        _git(worktree, "reset", "--hard", "-q", _RESEARCH_REF, check=True)
+        data = worktree / rel if rel not in ("", ".") else worktree
+        for symbol in stale:
+            symbols.edit_symbol(data, symbol, no_auto=False)
+        _git(worktree, "add", "--", f"{_prefix(rel)}securities.csv", check=True)
+        _git(worktree, *price_schedule._QUIET, "commit", "-q", "-m",
+             f"Keep {', '.join(stale)} on the schedule",
+             "-m", f"{price_schedule.DATA_BRANCH} names them now, so the research's no_auto mark (#852) "
+                   "is dropped before the merge.", check=True)
+        head = _git(worktree, "rev-parse", "HEAD", check=True).stdout.strip()
+        _git(top, "update-ref", _RESEARCH_REF, head, check=True)
+    return head, [f"no_auto mark dropped for {', '.join(stale)}: {price_schedule.DATA_BRANCH} names them now"]
 
 
 # -- reporting ------------------------------------------------------------------------------

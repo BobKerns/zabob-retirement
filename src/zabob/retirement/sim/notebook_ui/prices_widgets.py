@@ -316,11 +316,12 @@ def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str | None],
                 display(StyledMarkdown("_dry run: no files written_"))
                 return
             found = {r.symbol: r.name for r in results if r.name and r.error is None}
-            marked = {r.symbol for r in results if r.error is None and (r.added or r.changed)} & new
-            for named in symbols.fill_names(data, found, marked):
+            asked = {r.symbol for r in results if r.error is None and (r.added or r.changed)} & new
+            filled, marked = symbols.name_and_mark(data, found, asked)
+            for named in filled:
                 display(StyledMarkdown(f"{named}: named {found[named]!r} in securities.csv"))
-            for one in sorted(marked):
-                display(StyledMarkdown(prices.no_auto_note(one)))
+            for line in symbols.marked_lines(asked, marked):
+                display(StyledMarkdown(line))
         if any(r.added or r.changed for r in results) and not dry_run.value:
             fetched()
 
@@ -383,9 +384,8 @@ class ResearchWaiter:
         if float(failed.get("at") or 0) >= self.queued_at:
             self.say(f"research of {self.symbol} failed: {failed.get('error')}")
             return True
-        last = state.get("last") or {}
-        if last.get("symbol") == self.symbol and float(last.get("at") or 0) >= self.queued_at \
-                and last.get("outcome") != "failed":
+        # From git, not the state's last run, which a later run replaces.
+        if research_schedule.last_researched(self.data_dir).get(self.symbol, 0.0) >= self.queued_at:
             self._tell(f"{self.symbol} is researched, waiting to merge into the data repo's main: "
                        f"{state.get('waiting') or 'soon'} (`sim builder status`)")
         elif self.symbol in research_schedule.queued(state):
@@ -447,7 +447,7 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
         if not typed:
             return picker.value
         try:
-            return symbols.normalize_symbol(typed)
+            return symbols.require_ticker(typed)  # not CASH, CD or a lot key (#852)
         except ValueError:
             return None
 
@@ -457,12 +457,16 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
         with out:
             if shown_symbol is None:
                 research_box.children = []
-                why = (f"{other.value.strip()!r} isn't a ticker: one word, no '/'" if other.value.strip()
+                why = (f"{other.value.strip()!r} isn't a ticker (one word, no '/'; not CASH, CD or a lot "
+                       "key)" if other.value.strip()
                        else "no symbols with prices to chart in securities.csv, allocations.csv, prices/ "
                             "or any lot; type one in Other symbol, or `sim symbol add` adds one")
                 display(StyledMarkdown(f"_{why}_"), clear=True)
                 return
-            research_box.children = [research_widget(research.latest_report(data, shown_symbol), shown_symbol)]
+            # While its new research is awaited, the report it replaces stays hidden (#852).
+            if not any(w.symbol == shown_symbol and w.thread.is_alive() for w in waiting):
+                research_box.children = [research_widget(research.latest_report(data, shown_symbol),
+                                                         shown_symbol)]
             history = prices.price_history(prices_dir, shown_symbol, start)
             if history is None or history.empty:
                 why = f" since {start}" if start else "; Fetch prices below gets them"
@@ -502,7 +506,9 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
         # The report shown is the one being replaced (Bob, #852).
         if queued_symbol == current():
             research_box.children = []
-        queue_status.value = html.escape(f"Queued {queued_symbol} for research ({said}).")
+        warn = (f" {prices.no_fetch_warning(queued_symbol)}"
+                if queued_symbol in prices.no_fetch_symbols(data) else "")
+        queue_status.value = html.escape(f"Queued {queued_symbol} for research ({said}).{warn}")
 
         def ready(report: Path) -> None:
             if current() == queued_symbol:

@@ -100,6 +100,8 @@ def test_history_widget_with_no_symbols_takes_a_typed_one(tmp_path: Path) -> Non
     assert picker.value is None and not widget.children[2].children  # nothing to show research of
     other.value = "newx"
     assert "sim symbol research NEWX" in widget.children[2].children[0].children[0].value
+    other.value = "CD"  # no ticker: nothing to fetch or research
+    assert not widget.children[2].children
 
 
 def test_other_symbol_fetches_one_the_data_repo_lacks_and_marks_it_no_auto(
@@ -346,6 +348,8 @@ def test_queue_research_queues_it_clears_the_report_and_shows_the_new_one(
     button.click()
     assert asked == ["QQQ"] and not research_box.children  # cleared while it runs
     assert "Queued QQQ for research" in status.value
+    widget.children[0].children[3].value = True  # Show 0 redraws: the old report stays hidden
+    assert not research_box.children
     newer = qqq_research.parents[1] / "2026-11-28" / "report.html"
     newer.parent.mkdir()
     newer.write_text("<html><body>QQQ 2026-11-28</body></html>", encoding="utf-8")
@@ -377,8 +381,8 @@ def test_the_research_waiter_reports_a_failure_and_waiting_to_merge(
     monkeypatch.setattr(research_schedule, "read_state", lambda _data: state)
     assert not waiter.check() and not waiter.check()
     assert said == ["NEWX is queued for research; the report shows here when it is ready"]  # once
-    state.update(queued=[], last={"symbol": "NEWX", "at": 150.0, "outcome": "researched"},
-                 waiting="main has uncommitted changes")
+    state.update(queued=[], waiting="main has uncommitted changes")
+    monkeypatch.setattr(research_schedule, "last_researched", lambda _data: {"NEWX": 150.0})
     assert not waiter.check()
     assert said[-1].startswith("NEWX is researched, waiting to merge into the data repo's main: "
                                "main has uncommitted changes")

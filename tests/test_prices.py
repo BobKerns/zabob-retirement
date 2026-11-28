@@ -372,6 +372,14 @@ def test_a_named_symbol_new_to_the_data_repo_is_marked_no_auto_and_skipped_after
     assert prices.no_auto_symbols(test_data_dir) == {"NEWX"}
 
 
+def test_a_new_symbol_that_cant_be_marked_says_so(test_data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (test_data_dir / "securities.csv").write_text("symbol,name\nQQQ,Q\nQQQ,Q again\n", encoding="utf-8")
+    monkeypatch.setitem(prices.PRICE_PROVIDERS, "yahoo", lambda: FakeProvider({"NEWX": DAILY}))
+    result = CliRunner().invoke(main, ["sim", "prices", "fetch", "NEWX", "--data-dir", str(test_data_dir)])
+    assert "warning: NEWX is new to the data repo but couldn't be marked no_auto" in result.output
+    assert "so marked no_auto" not in result.output
+
+
 def test_a_known_or_failed_symbol_is_not_marked_no_auto(
     test_data_dir: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

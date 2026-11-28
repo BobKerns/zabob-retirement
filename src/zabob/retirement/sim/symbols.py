@@ -28,9 +28,9 @@ from zabob.retirement.sim.loader import _validate_allocations, _validate_securit
 
 __all__ = [
     "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "allocation_sets", "clear_no_auto_for_new_lots",
-    "delete_symbol", "edit_symbol", "lot_holders",
+    "delete_symbol", "edit_symbol", "lot_holders", "marked_lines", "name_and_mark",
     "fetch_text", "has_weights", "holders", "latest_set", "leftovers", "no_fetch_symbols",
-    "normalize_symbol", "parse_weights", "plan_delete", "security_name", "symbol_table", "unknown",
+    "normalize_symbol", "parse_weights", "plan_delete", "require_ticker", "security_name", "symbol_table", "unknown",
     "weights_text",
 ]
 
@@ -212,6 +212,19 @@ def unknown(data_dir: Path, symbols: Iterable[str]) -> set[str]:
     return {s for s in symbols if s not in named and s not in NO_PRICE_SYMBOLS and not is_lot_key(s)}
 
 
+def marked_lines(asked: Set[str], marked: list[str]) -> list[str]:
+    """What a fetch or research says of the new symbols ``asked`` to be
+    marked ``no_auto``: a note for each ``marked``, a warning for the rest
+    (``securities.csv`` couldn't be written, #852)."""
+    from zabob.retirement.sim.prices import no_auto_note
+
+    return [no_auto_note(s) if s in marked else
+            f"warning: {s} is new to the data repo but couldn't be marked no_auto: securities.csv "
+            "can't be written as it is (`sim check` says why); the background builder will fetch and "
+            "research it"
+            for s in sorted(asked)]
+
+
 def lot_holders(data_dir: Path) -> dict[str, set[str]]:
     """Symbol to the lots that name it, in every scenario: what
     :func:`clear_no_auto_for_new_lots` compares before and after an edit."""
@@ -219,16 +232,17 @@ def lot_holders(data_dir: Path) -> dict[str, set[str]]:
 
 
 def clear_no_auto_for_new_lots(data_dir: Path, before: Mapping[str, Set[str]]) -> list[str]:
-    """Clear ``no_auto`` (#852) on each symbol a lot was given since
-    ``before`` (:func:`lot_holders`): putting a symbol on a lot means keeping
-    it, so its prices and research go on the schedules, as after ``sim
-    symbol add`` (Bob). A symbol a lot already held keeps its mark, so one
-    marked on purpose stays marked. Returns the symbols cleared."""
+    """Clear ``no_auto`` (#852) on each symbol no lot held in ``before``
+    (:func:`lot_holders`) and one does now: putting a symbol on a lot means
+    keeping it, so its prices and research go on the schedules, as after
+    ``sim symbol add`` (Bob). A symbol some lot already held keeps its mark,
+    so one marked on purpose stays marked, whatever is renamed, overridden
+    in a child scenario or added beside it. Returns the symbols cleared."""
     marked = no_auto_symbols(data_dir)
     if not marked:
         return []
     now = lot_holders(data_dir)
-    given = sorted(s for s in marked if now.get(s, set()) - set(before.get(s, ())))
+    given = sorted(s for s in marked if now.get(s) and not before.get(s))
     for symbol in given:
         edit_symbol(data_dir, symbol, no_auto=False)
     return given
@@ -268,6 +282,16 @@ def normalize_symbol(symbol: str) -> str:
     return symbol
 
 
+def require_ticker(symbol: str) -> str:
+    """``symbol`` normalized (:func:`normalize_symbol`), refused with
+    ``ValueError`` unless it is a ticker a provider could price or a
+    research could look up: not CASH, CD or an ``<account>:<lot>`` key (#852)."""
+    symbol = normalize_symbol(symbol)
+    if symbol in registries.SYMBOL_ASSET_CLASS or is_lot_key(symbol):
+        raise ValueError(f"{symbol} isn't a ticker: it has no prices to fetch or fund to research")
+    return symbol
+
+
 @dataclass
 class SymbolAdded:
     symbol: str
@@ -278,6 +302,8 @@ class SymbolAdded:
     """``allocations.csv`` rows were written."""
     auto: str | None = None
     """``"cleared"`` or ``"set"`` when the ``no_auto`` mark changed (#852)."""
+    replaced_name: str | None = None
+    """The name a look-up wrote, when ``name`` replaced it (#852)."""
 
 
 def _write_atomic(path: Path, header: list[str], rows: list[dict[str, str]]) -> Path:
@@ -327,11 +353,21 @@ def add_symbol(
     writes: list[_Write] = []
     path = data_dir / SECURITIES
     existing = next((r for r in _read(path)[1] if r.get("symbol") == symbol), None)
-    if name and existing is not None and existing.get("name"):
-        raise ValueError(f"{symbol} is already in {SECURITIES}, named {existing.get('name')!r}")
     was_by_hand = existing is not None and (existing.get(NO_AUTO) or "") == "1"
+    old_name = (existing or {}).get("name") or ""
+    replaced = None
+    if name and old_name:
+        if " ".join(name.split()) == old_name:
+            name = None  # already so named
+        elif was_by_hand:
+            replaced = old_name  # the name a look-up found: adding it names it as asked
+        else:
+            raise ValueError(f"{symbol} is already in {SECURITIES}, named {old_name!r}")
+    # Added with no other trace (no name, weights, prices or lot), a row says
+    # so, so a research's mark waiting to merge finds it named (#852).
+    ensure = no_auto is False and existing is None and bool(unknown(data_dir, {symbol}))
     security = _security_write(data_dir, symbol, name=name or None, no_fetch=True if no_fetch else None,
-                               no_auto=no_auto)
+                               no_auto=no_auto, ensure=ensure)
     if security is not None:
         writes.append(security)
 
@@ -340,7 +376,7 @@ def add_symbol(
 
     _write_all(writes)
     auto = "set" if no_auto and not was_by_hand else "cleared" if was_by_hand and no_auto is False else None
-    return SymbolAdded(symbol, named=bool(name), weighted=bool(weights), auto=auto)
+    return SymbolAdded(symbol, named=bool(name), weighted=bool(weights), auto=auto, replaced_name=replaced)
 
 
 def _weights_write(
@@ -411,21 +447,27 @@ def _write_all(writes: list[_Write]) -> None:
 
 
 def fill_names(data_dir: Path, names: Mapping[str, str], new: Set[str] = frozenset()) -> list[str]:
+    """:func:`name_and_mark`'s symbols named."""
+    return name_and_mark(data_dir, names, new)[0]
+
+
+def name_and_mark(data_dir: Path, names: Mapping[str, str],
+                  new: Set[str] = frozenset()) -> tuple[list[str], list[str]]:
     """Give each symbol in ``names`` its name in ``securities.csv`` where it
     has none, adding its row when absent (#640). A name already there is
     kept, and CASH, CD and lot keys are never named. A symbol in ``new``,
     one the data repo didn't know before a fetch or research named it
     (:func:`unknown`), gets a row marked ``no_auto``, named or not (#852).
-    Returns the symbols named; a file that wouldn't load afterwards is left
-    as it is."""
+    Returns the symbols named and those marked; a file that wouldn't load
+    afterwards is left as it is, and both are empty."""
     path = data_dir / SECURITIES
     header, rows = _read(path)
     header = header or list(_SECURITY_COLUMNS)
     if "symbol" not in header or "name" not in header:
-        return []
+        return [], []
     by_symbol = {(r.get("symbol") or "").strip(): r for r in rows}
     named = []
-    changed = False
+    marked = []
     for symbol in sorted({*names, *new}):
         if symbol in registries.SYMBOL_ASSET_CLASS or is_lot_key(symbol):
             continue
@@ -439,7 +481,7 @@ def fill_names(data_dir: Path, names: Mapping[str, str], new: Set[str] = frozens
                 header = [*header, NO_AUTO]
             if row.get(NO_AUTO) != "1":
                 row[NO_AUTO] = "1"
-                changed = True
+                marked.append(symbol)
         if not name:
             continue
         if row is None:
@@ -449,19 +491,19 @@ def fill_names(data_dir: Path, names: Mapping[str, str], new: Set[str] = frozens
             continue
         row["name"] = name
         named.append(symbol)
-    if not named and not changed:
-        return []
+    if not named and not marked:
+        return [], []
     issues: list[str] = []
     _validate_securities(rows, issues)
     if issues:
-        return []
+        return [], []
     os.replace(_write_atomic(path, header, rows), path)
-    return named
+    return named, marked
 
 
 def _security_write(
     data_dir: Path, symbol: str, *, name: str | None, no_fetch: bool | None,
-    no_auto: bool | None = None,
+    no_auto: bool | None = None, ensure: bool = False,
 ) -> _Write | None:
     """``securities.csv`` with ``symbol``'s name, ``no_fetch`` mark (#640) and
     ``no_auto`` mark (#852) changed (``None`` leaves one as it is), checked as
@@ -473,7 +515,7 @@ def _security_write(
         raise ValueError(f"{SECURITIES} has no symbol or name column")
     row = next((r for r in rows if r.get("symbol") == symbol), None)
     if row is None:
-        if not name and not no_fetch and not no_auto:
+        if not name and not no_fetch and not no_auto and not ensure:
             return None  # an unnamed, fetched symbol needs no row
         row = {"symbol": symbol, "name": ""}
         rows.append(row)
@@ -489,7 +531,7 @@ def _security_write(
             row[column] = "1" if mark else "0"
     # A mark never set reads as 0 whether blank or written: no change.
     if {k: v or "0" for k, v in row.items()} == {k: v or "0" for k, v in before.items()} \
-            and set(row) == set(before) and path.exists():
+            and set(row) == set(before) and path.exists() and not ensure:
         return None
     issues: list[str] = []
     _validate_securities(rows, issues)

@@ -15708,10 +15708,11 @@ def _fetch_prices(
     if not dry_run:
         found = {r.symbol: r.name for r in results if r.name and r.error is None}
         fetched = {r.symbol for r in results if r.error is None and (r.added or r.changed)} & new
-        for symbol in symbols_mod.fill_names(data, found, fetched):
+        named, marked = symbols_mod.name_and_mark(data, found, fetched)
+        for symbol in named:
             click.echo(f"{symbol}: named {found[symbol]!r} in securities.csv")
-        for symbol in sorted(fetched):
-            click.echo(prices.no_auto_note(symbol))
+        for line in symbols_mod.marked_lines(fetched, marked):
+            click.echo(line, err=line.startswith("warning"))
     return failed
 
 
@@ -17039,7 +17040,9 @@ def symbol_add_command(
         raise click.ClickException(str(exc)) from None
     symbol = added.symbol
     fetch = fetch and not never_fetch
-    if added.named:
+    if added.replaced_name:
+        click.echo(f"{symbol}: named {name!r} in securities.csv, in place of {added.replaced_name!r}")
+    elif added.named:
         click.echo(f"{symbol}: named {name!r} in securities.csv")
     if never_fetch:
         click.echo(f"{symbol}: marked no_fetch in securities.csv")
@@ -17377,8 +17380,8 @@ def symbol_research_command(
     click.echo(f"Bundle: {bundle}")
     if new:
         assert ticker is not None
-        symbols.fill_names(data, {}, {ticker})
-        click.echo(prices.no_auto_note(ticker))
+        for line in symbols.marked_lines({ticker}, symbols.name_and_mark(data, {}, {ticker})[1]):
+            click.echo(line, err=line.startswith("warning"))
     try:
         _research_bundle_written(data, bundle, label=label, key=key, ticker=ticker, as_of=as_of,
                                  name=name, replace=replace, yes=yes, open_page=open_page)
@@ -17431,6 +17434,10 @@ def _research_bundle_written(
         ticker = _ask_research_ticker(label, bundle, yes)
         if ticker is None:
             return
+        # #852: a ticker the data repo didn't know, given for research on a name.
+        if symbols.unknown(data, {ticker}):
+            for line in symbols.marked_lines({ticker}, symbols.name_and_mark(data, {}, {ticker})[1]):
+                click.echo(line, err=line.startswith("warning"))
     allocation.symbol = ticker
     if as_of:
         allocation.as_of = as_of
@@ -23549,11 +23556,14 @@ def builder_research(symbol: str | None, if_due: bool, queue_it: bool, data_dir:
     if queue_it:
         if symbol is None or if_due:
             raise click.UsageError("--queue takes a SYMBOL, and not --if-due")
+        resolved = _builder_data_dir(data_dir)
         try:
-            queued_symbol = symbols.normalize_symbol(symbol)
-            _made, said = builder.queue_research(_builder_data_dir(data_dir), queued_symbol)
+            queued_symbol = symbols.require_ticker(symbol)
         except ValueError as exc:
             raise click.UsageError(str(exc)) from None
+        _warn_no_fetch([queued_symbol], prices.no_fetch_symbols(resolved))
+        try:
+            _made, said = builder.queue_research(resolved, queued_symbol)
         except (research_schedule.ResearchScheduleError, price_schedule.PriceScheduleError) as exc:
             raise click.ClickException(str(exc)) from None
         click.echo(f"queued {queued_symbol} for research; {said}")

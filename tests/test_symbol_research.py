@@ -19,7 +19,7 @@ import pytest
 from click.testing import CliRunner
 
 from zabob.retirement.cli import main
-from zabob.retirement.sim import provenance, research, symbols
+from zabob.retirement.sim import prices, provenance, research, symbols
 
 
 def _sim(data_dir: Path, *args: str, input: str | None = None):
@@ -360,6 +360,18 @@ def test_weights_from_research_on_a_name_ask_for_a_ticker(test_data_dir: Path, r
     assert symbols.latest_set(test_data_dir, "ABCDX") == ("2026-09", [("stock_us", "60%"), ("bond", "40%")])
     assert symbols.security_name(test_data_dir, "ABCDX") == "A Balanced Index Fund"
     assert len(list((test_data_dir / "research" / "A-BALANCED-INDEX-FUND").iterdir())) == 1
+
+
+def test_a_new_ticker_given_for_research_on_a_name_is_marked_no_auto(
+    test_data_dir: Path, research_bundles: Path,
+) -> None:
+    # #852: the ticker answered later is as new as one named up front.
+    result = _sim(test_data_dir, "A Balanced Index Fund", "--from-bundle", str(research_bundles / "balanced-by-name"),
+                  "--no-open", input="newfd\n\ny\n")
+    assert result.exit_code == 0, result.output
+    assert "NEWFD: new to the data repo, so marked no_auto" in result.output
+    assert "NEWFD" in prices.no_auto_symbols(test_data_dir)
+    assert symbols.latest_set(test_data_dir, "NEWFD") is not None
 
 
 def test_weights_from_research_on_a_name_are_not_written_with_yes(

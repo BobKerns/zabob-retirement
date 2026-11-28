@@ -325,6 +325,41 @@ def test_a_failed_queued_symbol_is_dropped_from_the_queue(
     assert prices.no_auto_symbols(data) == set()  # nothing kept, nothing marked
 
 
+def test_a_queued_symbol_that_fails_before_its_run_is_recorded(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data, _ = fund_repo
+    research_schedule.queue(data, "NEWX", now=NOW)
+
+    def broken(*_a):
+        raise OSError("index.lock exists")
+
+    monkeypatch.setattr(research_schedule, "_prepare", broken)
+    with pytest.raises(OSError):
+        research_schedule.research(data, _worktree(data), now=NOW, runner=_runner(research_bundles))
+    state = research_schedule.read_state(data)
+    assert research_schedule.queued(state) == []
+    assert state["failing"]["NEWX"]["error"] == "OSError: index.lock exists"
+
+
+def test_a_mark_main_no_longer_needs_is_dropped_before_the_merge(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
+    commit_files: Callable[..., str],
+) -> None:
+    # #852: NEWX got prices on main (a fetch by hand, a lot) while its research waited.
+    data, repo = fund_repo
+    research_schedule.queue(data, "NEWX", now=NOW)
+    research_schedule.research(data, _worktree(data), now=NOW, runner=_runner(research_bundles))
+    commit_files(repo, {"sim/prices/security_price__NEWX.csv": "effective_date,price\n2026-10-30,10.00\n"},
+                 "NEWX prices")
+    lines = research_schedule.merge_pending(data, _worktree(data))
+    assert "no_auto mark dropped for NEWX: main names them now" in lines
+    assert "merged new research into main" in lines
+    assert prices.no_auto_symbols(data) == set()
+    assert research.latest_report(data, "NEWX") is not None
+
+
 def test_queue_research_wakes_the_builder(
     fund_repo: tuple[Path, git.Repo], monkeypatch: pytest.MonkeyPatch, researching: None,
 ) -> None:
@@ -340,6 +375,8 @@ def test_queue_research_wakes_the_builder(
     with pytest.raises(research_schedule.ResearchScheduleError, match="--no-research"):
         builder.queue_research(data, "NEWX")
     monkeypatch.setattr(builder, "read_config", lambda _paths: {"research": True})
+    with pytest.raises(research_schedule.ResearchScheduleError, match="isn't a ticker"):
+        builder.queue_research(data, "CD")
     result = CliRunner().invoke(main, ["sim", "builder", "research", "newx", "--queue", "--data-dir", str(data)])
     assert result.exit_code == 0, result.output
     assert "queued NEWX for research; asked the background builder to look again" in result.output

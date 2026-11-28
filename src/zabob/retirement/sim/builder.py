@@ -508,6 +508,10 @@ def note_behind(state_dir: Path, echo: Callable[[str], None] | None = None) -> N
          f"(git pull, on {branch})")
 
 
+# How long after a research run ends a queued one may start (#852).
+QUEUED_RESEARCH_PAUSE = 60.0
+
+
 # -- requests ----------------------------------------------------------------
 
 
@@ -640,6 +644,12 @@ def queue_research(data_dir: Path, symbol: str) -> tuple[float, str]:
     if not research_schedule.enabled(config):
         raise research_schedule.ResearchScheduleError(
             "another computer's builder writes for this data repo (sim builder status); queue it there")
+    from zabob.retirement.sim import symbols
+
+    try:
+        symbol = symbols.require_ticker(symbol)
+    except ValueError as exc:
+        raise research_schedule.ResearchScheduleError(str(exc)) from None
     made = research_schedule.queue(data_dir, symbol)
     return made, notify(data_dir)
 
@@ -1166,11 +1176,14 @@ class _Daemon:
                 self.log(line)
         # One that crashed before recording its day isn't started again
         # every minute: an hour later, as a failed fetch is. A queued symbol
-        # (#852) waits for no hour: each is tried once, then dropped.
+        # (#852) waits only a minute: a run that couldn't take it (another
+        # research holds the lock, the run crashed at start) mustn't be
+        # started again and again in the same breath.
         if not research_schedule.enabled(config):
             return
         waiting = research_schedule.queued(research_schedule.read_state(self.data_dir))
-        if (time.monotonic() - self.research_ended < 3600 and not waiting) \
+        pause = QUEUED_RESEARCH_PAUSE if waiting else 3600
+        if time.monotonic() - self.research_ended < pause \
                 or not research_schedule.due(self.data_dir, config, datetime.now(UTC)):
             return
         self.log("researching a symbol")

@@ -1548,8 +1548,8 @@ sim symbol add NEWFD
 
 clears the mark and puts it on the schedules. Putting it on a lot (`sim
 account lot add`, `sim account lot edit`, an investment or an import) clears
-it too, since a symbol you hold is one you keep; a symbol a lot already
-held keeps a mark you gave it. `sim symbol add NEWFD --no-auto` adds a
+it too, when no lot held it before, since a symbol you hold is one you
+keep; a symbol some lot already held keeps a mark you gave it. `sim symbol add NEWFD --no-auto` adds a
 symbol with the mark. `sim symbol list` shows the mark under its name.
 
 **Queue Research** in `symbols.ipynb` asks the background builder to
