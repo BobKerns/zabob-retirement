@@ -4,6 +4,7 @@ as the CLI reads them."""
 
 from __future__ import annotations
 
+import time
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -76,8 +77,8 @@ def test_history_widget_offers_every_symbol_and_limits_by_date(
     qqq_prices: Path, test_retire_alice_scenario: ScenarioConnection,
 ) -> None:
     widget = price_history_widget(test_retire_alice_scenario)
-    selectors, out, research, fetch = widget.children
-    picker, since, zero = selectors.children
+    selectors, out, research, _queue, fetch = widget.children
+    picker, _other, since, zero = selectors.children
     zero.value = True  # redraws from 0; must not raise
     # ABCDX has no prices yet: offered, so Fetch can get them (#839).
     assert ("QQQ - Nasdaq 100", "QQQ") in picker.options
@@ -90,11 +91,42 @@ def test_history_widget_offers_every_symbol_and_limits_by_date(
     assert "sim symbol research ABCDX" in research.children[0].children[0].value
 
 
-def test_history_widget_says_so_with_no_symbols(tmp_path: Path) -> None:
+def test_history_widget_with_no_symbols_takes_a_typed_one(tmp_path: Path) -> None:
     class _Source:
         data_dir = tmp_path
 
-    assert len(price_history_widget(_Source()).children) == 1  # ty: ignore[invalid-argument-type] - a stand-in
+    widget = price_history_widget(_Source())  # ty: ignore[invalid-argument-type] - a stand-in
+    picker, other, _since, _zero = widget.children[0].children
+    assert picker.value is None and not widget.children[2].children  # nothing to show research of
+    other.value = "newx"
+    assert "sim symbol research NEWX" in widget.children[2].children[0].children[0].value
+
+
+def test_other_symbol_fetches_one_the_data_repo_lacks_and_marks_it_no_auto(
+    fake_provider: None, qqq_prices: Path, test_retire_alice_scenario: ScenarioConnection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #852: a look at a symbol that isn't in the data repo.
+    shown: list[str] = []
+    monkeypatch.setattr(prices_widgets, "display", lambda item, **_: shown.append(str(getattr(item, "data", item))))
+    widget = price_history_widget(test_retire_alice_scenario)
+    _picker, other, _since, _zero = widget.children[0].children
+    other.value = "newx"
+    assert any("no prices for NEWX" in line for line in shown)
+    _since, _provider, _refresh, _dry_run, go, _out = _fetch_parts(widget.children[4].children[0])
+    go.click()
+    assert (qqq_prices / "prices" / "security_price__NEWX.csv").exists()
+    assert prices.no_auto_symbols(qqq_prices) == {"NEWX"}
+    assert any("NEWX: new to the data repo, so marked no_auto" in line for line in shown)
+    assert any("**NEWX**: 2 price(s)" in line for line in shown)  # redrawn with them
+    # Marked no_auto, it is still offered (unlike no_fetch).
+    picker = price_history_widget(test_retire_alice_scenario).children[0].children[0]
+    assert "NEWX" in [value for _label, value in picker.options]
+    # A pick from the list clears the typed one.
+    picked = price_history_widget(test_retire_alice_scenario)
+    picked.children[0].children[1].value = "zzz"
+    picked.children[0].children[0].value = "QQQ"
+    assert picked.children[0].children[1].value == ""
 
 
 def test_history_figure_starts_the_axis_at_zero_when_asked(qqq_prices: Path) -> None:
@@ -292,3 +324,64 @@ def test_fetch_widget_warns_of_a_no_fetch_symbol_and_goes_ahead(
     go.click()
     assert any("ABCDX is marked no_fetch" in line for line in shown)
     assert (qqq_prices / "prices" / "security_price__ABCDX.csv").exists()
+
+
+def test_queue_research_queues_it_clears_the_report_and_shows_the_new_one(
+    qqq_research: Path, test_retire_alice_scenario: ScenarioConnection, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #852: queued to the background builder, not run in the kernel.
+    from zabob.retirement.sim import builder
+
+    asked: list[str] = []
+
+    def queue(data_dir: Path, symbol: str) -> tuple[float, str]:
+        asked.append(symbol)
+        return time.time(), "asked the background builder to look again"
+
+    monkeypatch.setattr(builder, "queue_research", queue)
+    monkeypatch.setattr(prices_widgets, "POLL_SECONDS", 0.01)
+    widget = price_history_widget(test_retire_alice_scenario, symbol="QQQ")
+    research_box, (button, status) = widget.children[2], widget.children[3].children
+    assert research_box.children  # the 2026-11-02-2 report
+    button.click()
+    assert asked == ["QQQ"] and not research_box.children  # cleared while it runs
+    assert "Queued QQQ for research" in status.value
+    newer = qqq_research.parents[1] / "2026-11-28" / "report.html"
+    newer.parent.mkdir()
+    newer.write_text("<html><body>QQQ 2026-11-28</body></html>", encoding="utf-8")
+    deadline = time.monotonic() + 10
+    while "ready" not in status.value and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert status.value == "QQQ&#x27;s research is ready."
+    assert "QQQ/2026-11-28/report.html" in research_box.children[0].children[0].children[0].value
+
+
+def test_queue_research_says_why_it_was_not_queued(
+    qqq_prices: Path, test_retire_alice_scenario: ScenarioConnection,
+) -> None:
+    widget = price_history_widget(test_retire_alice_scenario, symbol="QQQ")
+    button, status = widget.children[3].children
+    button.click()  # the tests switch the builder off
+    assert "Not queued: background builds are off" in status.value
+    assert "sim symbol research QQQ" in status.value
+
+
+def test_the_research_waiter_reports_a_failure_and_waiting_to_merge(
+    qqq_prices: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zabob.retirement.sim import research_schedule
+
+    said: list[str] = []
+    waiter = prices_widgets.ResearchWaiter(qqq_prices, "NEWX", None, 100.0, lambda _r: None, said.append)
+    state: dict = {"queued": [{"symbol": "NEWX", "at": 100.0}]}
+    monkeypatch.setattr(research_schedule, "read_state", lambda _data: state)
+    assert not waiter.check() and not waiter.check()
+    assert said == ["NEWX is queued for research; the report shows here when it is ready"]  # once
+    state.update(queued=[], last={"symbol": "NEWX", "at": 150.0, "outcome": "researched"},
+                 waiting="main has uncommitted changes")
+    assert not waiter.check()
+    assert said[-1].startswith("NEWX is researched, waiting to merge into the data repo's main: "
+                               "main has uncommitted changes")
+    state["failing"] = {"NEWX": {"error": "the skill gave up", "at": 200.0}}
+    assert waiter.check()
+    assert said[-1] == "research of NEWX failed: the skill gave up"

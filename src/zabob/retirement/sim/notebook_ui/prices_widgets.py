@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import html
 import os
+import threading
+import time
 import webbrowser
 from collections.abc import Callable
 from datetime import UTC, date, datetime
@@ -28,7 +30,7 @@ from zabob.retirement.sim.price_charts import price_history_figure
 from zabob.retirement.sim.notebook_ui.styled import StyledMarkdown, show_figure
 
 __all__ = [
-    "fetch_widget", "price_check_view", "price_check_widget",
+    "ResearchWaiter", "fetch_widget", "price_check_view", "price_check_widget",
     "price_history_figure", "price_history_widget", "report_frame", "research_widget",
     "served_url", "symbol_table_view", "symbol_table_widget",
 ]
@@ -226,7 +228,8 @@ def research_widget(report: Path | None, symbol: str) -> widgets.VBox:
     which shows it in the notebook, wherever it runs."""
     if report is None:
         return widgets.VBox([widgets.HTML(
-            f"Research: none. <code>sim symbol research {html.escape(symbol)}</code> makes a report.")])
+            f"Research: none. Queue Research, or <code>sim symbol research {html.escape(symbol)}</code>, "
+            "makes a report.")])
     label = f"{report.parent.name} report"
     url = served_url(report)
     items: list[widgets.Widget] = []
@@ -267,14 +270,15 @@ def report_frame(report: Path) -> str:
             f'srcdoc="{html.escape(page, quote=True)}"></iframe></div>')
 
 
-def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str],
+def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str | None],
                  fetched: Callable[[], None]) -> widgets.VBox:
-    """``sim prices fetch SYMBOL`` for the picked symbol, with its options:
-    **Since** (by default, as there, the December before the earliest
-    scenario start's year), **Provider**, **Refresh** (overwrite stored
-    prices) and **Dry run**. An earlier Since fills in older history;
-    nothing already stored changes without Refresh. ``fetched`` runs after
-    a fetch that wrote anything."""
+    """``sim prices fetch SYMBOL`` for the picked (or typed) symbol, with its
+    options: **Since** (by default, as there, the December before the
+    earliest scenario start's year), **Provider**, **Refresh** (overwrite
+    stored prices) and **Dry run**. An earlier Since fills in older history;
+    nothing already stored changes without Refresh. A symbol the data repo
+    didn't know is marked ``no_auto`` once fetched (#852). ``fetched`` runs
+    after a fetch that wrote anything."""
     data = source.data_dir
     scenarios_dir = data / "scenarios"
     earliest = prices.prices_in_use(scenarios_dir).earliest_start if scenarios_dir.is_dir() else None
@@ -289,13 +293,18 @@ def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str],
 
     def _fetch(_button: Any = None) -> None:
         picked = symbol()
+        results: list[prices.FetchResult] = []
         with out:
             out.clear_output()
+            if picked is None:
+                display(StyledMarkdown("_pick a symbol, or type one in Other symbol_"))
+                return
             if since.value is None:
                 display(StyledMarkdown("_pick a Since date_"))
                 return
             if picked in prices.no_fetch_symbols(data):
                 display(StyledMarkdown(prices.no_fetch_warning(picked)))
+            new = symbols.unknown(data, {picked})
             # Today as of the click: a kernel can stay open for days.
             results = prices.fetch_prices(
                 data / "prices", [picked], prices.PRICE_PROVIDERS[provider.value](),
@@ -307,13 +316,88 @@ def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str],
                 display(StyledMarkdown("_dry run: no files written_"))
                 return
             found = {r.symbol: r.name for r in results if r.name and r.error is None}
-            for named in prices.fill_names(data, found):
+            marked = {r.symbol for r in results if r.error is None and (r.added or r.changed)} & new
+            for named in symbols.fill_names(data, found, marked):
                 display(StyledMarkdown(f"{named}: named {found[named]!r} in securities.csv"))
-        if any(r.added or r.changed for r in results):
+            for one in sorted(marked):
+                display(StyledMarkdown(prices.no_auto_note(one)))
+        if any(r.added or r.changed for r in results) and not dry_run.value:
             fetched()
 
     go.on_click(_fetch)
     return widgets.VBox([widgets.HBox([since, provider]), widgets.HBox([refresh, dry_run, go]), out])
+
+
+# How often a queued research is looked for, and for how long (#852): a run
+# takes several minutes, and may wait behind the day's or another queued one.
+POLL_SECONDS = 10.0
+WAIT_SECONDS = 6 * 3600.0
+
+
+class ResearchWaiter:
+    """Watches for the research of one queued symbol (#852), from a thread of
+    its own, while the kernel lives: ``ready`` gets the new report once it
+    is in the data repo (merged into main), ``say`` the news before then (a
+    failure, research waiting to merge). Starting another stops this one."""
+
+    def __init__(self, data_dir: Path, symbol: str, before: Path | None, queued_at: float,
+                 ready: Callable[[Path], None], say: Callable[[str], None]) -> None:
+        self.data_dir, self.symbol, self.before, self.queued_at = data_dir, symbol, before, queued_at
+        self.ready, self.say = ready, say
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._run, name=f"research {symbol}", daemon=True)
+        self._said = ""
+
+    def start(self) -> ResearchWaiter:
+        self.thread.start()
+        return self
+
+    def stop(self) -> None:
+        self.stopped.set()
+
+    def _run(self) -> None:
+        deadline = time.monotonic() + WAIT_SECONDS
+        while not self.stopped.is_set():
+            try:
+                if self.check():
+                    return
+            except Exception as exc:  # noqa: BLE001 - a thread's error would otherwise vanish
+                self.say(f"stopped watching for {self.symbol}'s research: {exc}")
+                return
+            if time.monotonic() > deadline:
+                self.say(f"no research for {self.symbol} yet; `sim builder status` says where it is, "
+                         "and running this cell again shows it once it is done")
+                return
+            self.stopped.wait(POLL_SECONDS)
+
+    def check(self) -> bool:
+        """Look once; True when there is nothing more to wait for."""
+        from zabob.retirement.sim import research_schedule
+
+        report = research.latest_report(self.data_dir, self.symbol)
+        if report is not None and report != self.before:
+            self.ready(report)
+            return True
+        state = research_schedule.read_state(self.data_dir)
+        failed = (state.get("failing") or {}).get(self.symbol) or {}
+        if float(failed.get("at") or 0) >= self.queued_at:
+            self.say(f"research of {self.symbol} failed: {failed.get('error')}")
+            return True
+        last = state.get("last") or {}
+        if last.get("symbol") == self.symbol and float(last.get("at") or 0) >= self.queued_at \
+                and last.get("outcome") != "failed":
+            self._tell(f"{self.symbol} is researched, waiting to merge into the data repo's main: "
+                       f"{state.get('waiting') or 'soon'} (`sim builder status`)")
+        elif self.symbol in research_schedule.queued(state):
+            self._tell(f"{self.symbol} is queued for research; the report shows here when it is ready")
+        else:
+            self._tell(f"researching {self.symbol} (a run takes several minutes)")
+        return False
+
+    def _tell(self, text: str) -> None:
+        if text != self._said:
+            self._said = text
+            self.say(text)
 
 
 def price_history_widget(source: ScenarioConnection, symbol: str | None = None, **_) -> widgets.VBox:
@@ -321,53 +405,125 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
     each price's change from the one before; its latest research report; and
     a fetch of its prices, which can fill in older history (#839). Offers
     every symbol the data repo names that has prices to fetch (not CASH or
-    CD, nor one marked no_fetch); a "From" date limits the chart and table,
-    and "Show 0" starts the price axis at zero."""
-    prices_dir = source.data_dir / "prices"
-    table = symbols.symbol_table(source.data_dir)
+    CD, nor one marked no_fetch); **Other symbol** takes any other ticker,
+    for a look at one the data repo doesn't know yet (#852). A "From" date
+    limits the chart and table, and "Show 0" starts the price axis at zero.
+
+    **Queue Research** leaves the symbol for the background builder to
+    research (``sim builder research SYMBOL --queue``) rather than running it
+    in the kernel; while the kernel lives and the cell isn't run again, its
+    report shows here when it is ready. A symbol the data repo didn't know
+    is marked ``no_auto`` once fetched or researched, so the builder doesn't
+    take it up on its own; ``sim symbol add`` does that."""
+    data = source.data_dir
+    prices_dir = data / "prices"
+    table = symbols.symbol_table(data)
     # A symbol marked no_fetch is kept in dollars, with no prices to chart (Bob, #839).
     marked = set(table.loc[table["no_fetch"], "symbol"])
     choices = sorted(s for s in table["symbol"]
                      if s not in registries.SYMBOL_ASSET_CLASS and ":" not in s and s not in marked)
-    if not choices:
-        out = widgets.Output()
-        with out:
-            display(StyledMarkdown("_no symbols with prices to chart in securities.csv, allocations.csv, "
-                                   "prices/ or any lot; `sim symbol add` adds one_"))
-        return widgets.VBox([out])
     names = {s: n for s, n in zip(table["symbol"], table["name"], strict=True) if n}
     picker = widgets.Dropdown(
         options=[(f"{s} - {names[s]}" if s in names else s, s) for s in choices],
-        value=symbol if symbol in choices else choices[0],
+        value=symbol if symbol in choices else (choices[0] if choices else None),
         description="Symbol:", layout=widgets.Layout(width="max-content"),
     )
+    other = widgets.Text(value="", placeholder="any ticker", description="Other symbol:",
+                         continuous_update=False, style={"description_width": "initial"},
+                         layout=widgets.Layout(width="16em"))
+    if symbol and symbol not in choices:
+        other.value = symbol
     since = widgets.DatePicker(description="From:", value=None)
     zero = widgets.Checkbox(description="Show 0 on the price axis", value=False, indent=False)
     out = widgets.Output()
     research_box = widgets.VBox()
+    queue_button = widgets.Button(description="Queue Research",
+                                  tooltip="Have the background builder research it (sim builder research --queue)")
+    queue_status = widgets.HTML("")
+    waiting: list[ResearchWaiter] = []
+
+    def current() -> str | None:
+        typed = other.value.strip()
+        if not typed:
+            return picker.value
+        try:
+            return symbols.normalize_symbol(typed)
+        except ValueError:
+            return None
 
     def _redraw(*_):
         start: date | None = since.value
-        history = prices.price_history(prices_dir, picker.value, start)
-        research_box.children = [research_widget(research.latest_report(source.data_dir, picker.value),
-                                                 picker.value)]
+        shown_symbol = current()
         with out:
+            if shown_symbol is None:
+                research_box.children = []
+                why = (f"{other.value.strip()!r} isn't a ticker: one word, no '/'" if other.value.strip()
+                       else "no symbols with prices to chart in securities.csv, allocations.csv, prices/ "
+                            "or any lot; type one in Other symbol, or `sim symbol add` adds one")
+                display(StyledMarkdown(f"_{why}_"), clear=True)
+                return
+            research_box.children = [research_widget(research.latest_report(data, shown_symbol), shown_symbol)]
+            history = prices.price_history(prices_dir, shown_symbol, start)
             if history is None or history.empty:
                 why = f" since {start}" if start else "; Fetch prices below gets them"
-                display(StyledMarkdown(f"_no prices for {picker.value}{why}_"), clear=True)
+                display(StyledMarkdown(f"_no prices for {shown_symbol}{why}_"), clear=True)
                 return
-            display(StyledMarkdown(f"**{picker.value}**: {len(history)} price(s), "
+            display(StyledMarkdown(f"**{shown_symbol}**: {len(history)} price(s), "
                                    f"{history['effective_date'].iloc[0]} to "
                                    f"{history['effective_date'].iloc[-1]}"), clear=True)
-            show_figure(price_history_figure(history, picker.value, zero=zero.value))
+            show_figure(price_history_figure(history, shown_symbol, zero=zero.value))
             shown = history.iloc[::-1].set_index("effective_date")
             display(shown.style.format({"price": prices.format_price, "change": _percent}, na_rep=""))
 
-    picker.observe(_redraw, names="value")
+    def _picked(change: dict[str, Any]) -> None:
+        if other.value:
+            other.value = ""  # redraws, now with the pick
+        else:
+            _redraw()
+
+    def _queue(_button: Any = None) -> None:
+        from zabob.retirement.sim import builder, price_schedule, research_schedule
+
+        queued_symbol = current()
+        if queued_symbol is None:
+            queue_status.value = "Pick a symbol, or type one in Other symbol, to research."
+            return
+        before = research.latest_report(data, queued_symbol)
+        try:
+            made, said = builder.queue_research(data, queued_symbol)
+        except (research_schedule.ResearchScheduleError, price_schedule.PriceScheduleError) as exc:
+            queue_status.value = (f"Not queued: {html.escape(str(exc))}. "
+                                  f"<code>sim symbol research {html.escape(queued_symbol)}</code> "
+                                  "researches it at the command line.")
+            return
+        for old in waiting:
+            old.stop()
+        waiting.clear()
+        # The report shown is the one being replaced (Bob, #852).
+        if queued_symbol == current():
+            research_box.children = []
+        queue_status.value = html.escape(f"Queued {queued_symbol} for research ({said}).")
+
+        def ready(report: Path) -> None:
+            if current() == queued_symbol:
+                research_box.children = [research_widget(report, queued_symbol)]
+                queue_status.value = html.escape(f"{queued_symbol}'s research is ready.")
+            else:
+                queue_status.value = html.escape(f"{queued_symbol}'s research is ready; pick it to see it.")
+
+        def say(text: str) -> None:
+            queue_status.value = html.escape(text)
+
+        waiting.append(ResearchWaiter(data, queued_symbol, before, made, ready, say).start())
+
+    picker.observe(_picked, names="value")
+    other.observe(_redraw, names="value")
     since.observe(_redraw, names="value")
     zero.observe(_redraw, names="value")
-    fetch = widgets.Accordion(children=[fetch_widget(source, lambda: picker.value, _redraw)])
+    queue_button.on_click(_queue)
+    fetch = widgets.Accordion(children=[fetch_widget(source, current, _redraw)])
     fetch.set_title(0, "Fetch prices (sim prices fetch)")
     fetch.selected_index = None
     _redraw()
-    return widgets.VBox([widgets.HBox([picker, since, zero]), out, research_box, fetch])
+    return widgets.VBox([widgets.HBox([picker, other, since, zero]), out, research_box,
+                         widgets.HBox([queue_button, queue_status]), fetch])

@@ -1532,6 +1532,32 @@ Named on the command line (`sim prices fetch XYZFD`, `sim symbol research
 XYZFD`) it still runs, with a warning. A price fetch or research that
 finds a symbol's name fills in a missing one in `securities.csv`.
 
+#### Looking at a symbol you don't hold
+
+To look at a fund before buying it, fetch or research it by name, at the
+command line (`sim prices fetch NEWFD`, `sim symbol research NEWFD`) or in
+`symbols.ipynb`'s **Other symbol** box. A symbol the data repo didn't know
+is then marked `no_auto` in `securities.csv`: it is listed and charted
+like any other, and fetched or researched whenever you name it, but the
+background builder leaves it alone, so a lot of looking around doesn't
+fill its daily fetch and monthly research. When you decide to keep it,
+
+```sh
+sim symbol add NEWFD
+```
+
+clears the mark and puts it on the schedules; adding is the only way
+there. `sim symbol add NEWFD --no-auto` adds a symbol with the mark.
+`sim symbol list` shows the mark under its name.
+
+**Queue Research** in `symbols.ipynb` asks the background builder to
+research the symbol next, at any hour, instead of running it in the
+notebook (`sim builder research NEWFD --queue` does the same). Any report
+shown is cleared, and while the notebook's kernel runs and the cell isn't
+run again, the new report shows there once the builder has merged it into
+`main`, which waits until `main` has no uncommitted changes (`sim builder
+status` says why it waits).
+
 ### 4.12 Make a new investment, or a Roth conversion
 
 **Video.** *Investments* walks through this section and §4.2 and §4.11

@@ -39,8 +39,8 @@ if TYPE_CHECKING:
 __all__ = [
     "FetchResult", "PRICE_FILE_PREFIX", "PRICE_PROVIDERS", "PriceProvider", "PriceUse",
     "YahooProvider", "check_prices", "default_since", "fetch_line", "fetch_prices", "format_price",
-    "known_symbols", "merge_price_rows", "month_end_closes", "no_fetch_warning", "price_files", "price_history",
-    "price_summary", "prices_in_use",
+    "known_symbols", "merge_price_rows", "month_end_closes", "no_auto_note", "no_auto_symbols",
+    "no_fetch_warning", "price_files", "price_history", "price_summary", "prices_in_use",
 ]
 
 PRICE_COLUMNS = ("effective_date", "price")
@@ -196,22 +196,38 @@ def _csv_symbols(path: Path) -> set[str]:
         }
 
 
-def no_fetch_symbols(data_dir: Path) -> set[str]:
-    """Symbols ``securities.csv`` marks ``no_fetch`` (#640): no price fetch
-    or research takes them unless they are named."""
+def _marked(data_dir: Path, column: str) -> set[str]:
+    """Symbols whose ``securities.csv`` ``column`` cell is ``1``."""
     path = data_dir / "securities.csv"
     if not path.exists():
         return set()
     with path.open(newline="", encoding="utf-8") as fh:
         return {s for row in csv.DictReader(fh)
                 if (s := (row.get("symbol") or "").strip())
-                and (row.get("no_fetch") or "").strip() == "1"}
+                and (row.get(column) or "").strip() == "1"}
+
+
+def no_fetch_symbols(data_dir: Path) -> set[str]:
+    """Symbols ``securities.csv`` marks ``no_fetch`` (#640): no price fetch
+    or research takes them unless they are named."""
+    return _marked(data_dir, "no_fetch")
+
+
+def no_auto_symbols(data_dir: Path) -> set[str]:
+    """Symbols ``securities.csv`` marks ``no_auto`` (#852): looked up by
+    hand (a fetch or research that named one the data repo didn't know),
+    so only a request that names them fetches or researches them, never the
+    background builder's schedule or a fetch with none named. Unlike
+    ``no_fetch``, nothing warns when one is named, and the notebook charts
+    them. ``sim symbol add`` clears the mark."""
+    return _marked(data_dir, "no_auto")
 
 
 def fetchable(data_dir: Path, symbols: Iterable[str]) -> list[str]:
-    """``symbols`` less the ones marked ``no_fetch``, sorted: what a fetch
-    or research with no symbol named takes (#640)."""
-    return sorted(set(symbols) - no_fetch_symbols(data_dir))
+    """``symbols`` less the ones marked ``no_fetch`` (#640) or ``no_auto``
+    (#852), sorted: what a fetch or research with no symbol named takes,
+    the background builder's included."""
+    return sorted(set(symbols) - no_fetch_symbols(data_dir) - no_auto_symbols(data_dir))
 
 
 def fill_names(data_dir: Path, names: dict[str, str]) -> list[str]:
@@ -312,6 +328,13 @@ def no_fetch_warning(symbol: str) -> str:
     ahead (#640), at the command line and in symbols.ipynb (#839)."""
     return (f"warning: {symbol} is marked no_fetch in securities.csv; going ahead since "
             f"you named it (sim symbol edit {symbol} --may-fetch clears the mark)")
+
+
+def no_auto_note(symbol: str) -> str:
+    """What a fetch or research says of a symbol it marked ``no_auto`` (#852),
+    at the command line and in symbols.ipynb."""
+    return (f"{symbol}: new to the data repo, so marked no_auto in securities.csv: the background "
+            f"builder leaves it alone (sim symbol add {symbol} puts it on the schedule)")
 
 
 def fetch_line(result: FetchResult) -> str:

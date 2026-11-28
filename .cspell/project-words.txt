@@ -39,6 +39,7 @@ axvspan
 Backblaze
 backfillable
 backticked
+BADX
 BALAMT
 BANKACCTFROM
 BANKACCTTO
@@ -313,7 +314,9 @@ nbstripout
 ncol
 networth
 Neue
+NEWFD
 NEWFILEUID
+NEWX
 nextstrain
 NGROUPS
 NOCASE

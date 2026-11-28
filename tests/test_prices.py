@@ -349,6 +349,39 @@ def test_a_bare_fetch_skips_a_no_fetch_symbol_and_a_named_one_warns(
     assert [asked[0] for asked in provider.asked] == ["QQQ", "AAA"]
 
 
+def test_a_named_symbol_new_to_the_data_repo_is_marked_no_auto_and_skipped_after(
+    test_data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #852: looked up by hand, it stays off the bare fetch the builder runs.
+    (test_data_dir / "securities.csv").write_text("symbol,name\nQQQ,Q\n", encoding="utf-8")
+    provider = FakeProvider({"NEWX": DAILY, "QQQ": DAILY})
+    monkeypatch.setitem(prices.PRICE_PROVIDERS, "yahoo", lambda: provider)
+    runner = CliRunner()
+    named = runner.invoke(main, ["sim", "prices", "fetch", "newx", "--data-dir", str(test_data_dir)])
+    assert named.exit_code == 0, named.output
+    assert "NEWX: new to the data repo, so marked no_auto" in named.output
+    assert "warning" not in named.output
+    assert prices.no_auto_symbols(test_data_dir) == {"NEWX"}
+    assert "NEWX" in prices.known_symbols(test_data_dir)
+    bare = runner.invoke(main, ["sim", "prices", "fetch", "--data-dir", str(test_data_dir)])
+    assert bare.exit_code == 0, bare.output
+    assert [asked[0] for asked in provider.asked] == ["NEWX", "QQQ"]
+    # Named again: fetched, no warning, and the mark stays.
+    again = runner.invoke(main, ["sim", "prices", "fetch", "NEWX", "--data-dir", str(test_data_dir)])
+    assert again.exit_code == 0 and "no_auto" not in again.output
+    assert prices.no_auto_symbols(test_data_dir) == {"NEWX"}
+
+
+def test_a_known_or_failed_symbol_is_not_marked_no_auto(
+    test_data_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (test_data_dir / "securities.csv").write_text("symbol,name\nQQQ,Q\n", encoding="utf-8")
+    monkeypatch.setitem(prices.PRICE_PROVIDERS, "yahoo", lambda: FakeProvider({"QQQ": DAILY}))
+    result = CliRunner().invoke(main, ["sim", "prices", "fetch", "QQQ", "BADX", "--data-dir", str(test_data_dir)])
+    assert "BADX: not found" in result.output
+    assert prices.no_auto_symbols(test_data_dir) == set()
+
+
 def test_a_held_symbol_still_fails_a_bare_fetch(
     test_data_dir: Path, add_account_value, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

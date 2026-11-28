@@ -14,7 +14,7 @@ from __future__ import annotations
 import csv
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Set
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,14 +22,15 @@ import pandas as pd
 
 from zabob.retirement.sim import registries, units
 from zabob.retirement.sim.asset_classes import is_lot_key
-from zabob.retirement.sim.prices import no_fetch_symbols, price_files
+from zabob.retirement.sim.prices import NO_PRICE_SYMBOLS, known_symbols, no_auto_symbols, no_fetch_symbols, price_files
 from zabob.retirement.sim.dates import month_end_iso
 from zabob.retirement.sim.loader import _validate_allocations, _validate_securities
 
 __all__ = [
     "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "allocation_sets", "delete_symbol", "edit_symbol",
     "fetch_text", "has_weights", "holders", "latest_set", "leftovers", "no_fetch_symbols",
-    "normalize_symbol", "parse_weights", "plan_delete", "security_name", "symbol_table", "weights_text",
+    "normalize_symbol", "parse_weights", "plan_delete", "security_name", "symbol_table", "unknown",
+    "weights_text",
 ]
 
 SECURITIES = "securities.csv"
@@ -37,6 +38,8 @@ ALLOCATIONS = "allocations.csv"
 _SECURITY_COLUMNS = ["symbol", "name"]
 # #640: optional; written only once some symbol is marked.
 NO_FETCH = "no_fetch"
+# #852: optional too; a symbol looked up by hand, kept off the schedules.
+NO_AUTO = "no_auto"
 _ALLOCATION_COLUMNS = ["symbol", "as_of", "asset_class", "weight"]
 # A file to write: its path, header and rows (see _write_all).
 type _Write = tuple[Path, list[str], list[dict[str, str]]]
@@ -148,9 +151,12 @@ def weights_text(as_of: str, classes: list[tuple[str, str]]) -> str:
     return ", ".join(f"{cls} {weight}" for cls, weight in classes) + (f" (as of {as_of})" if as_of else "")
 
 
-def fetch_text(marked: bool) -> str:
-    """What a symbol's ``no_fetch`` mark means, for a status line."""
-    return "marked no_fetch" if marked else "fetched and researched"
+def fetch_text(marked: bool, by_hand: bool = False) -> str:
+    """What a symbol's ``no_fetch`` (and ``no_auto``, #852) mark means, for a
+    status line."""
+    if marked:
+        return "marked no_fetch"
+    return "marked no_auto: fetched and researched only when named" if by_hand else "fetched and researched"
 
 
 def symbol_table(data_dir: Path) -> pd.DataFrame:
@@ -158,9 +164,10 @@ def symbol_table(data_dir: Path) -> pd.DataFrame:
     holders. Columns: ``symbol``, ``name``, ``allocation``, ``allocation_sets``,
     ``prices``, ``latest_price``, ``latest_date`` (the shared ``prices/`` file),
     ``scenario_prices`` (the scenarios with their own), ``held_by``,
-    ``no_fetch`` (#640)."""
+    ``no_fetch`` (#640), ``no_auto`` (#852)."""
     names = {row["symbol"]: row.get("name", "") for row in _read(data_dir / SECURITIES)[1] if row.get("symbol")}
     marked = no_fetch_symbols(data_dir)
+    by_hand = no_auto_symbols(data_dir)
     weights = _latest_weights([  # account:lot keys class a lot, not a symbol (#326)
         r for r in _read(data_dir / ALLOCATIONS)[1] if r.get("symbol") and not is_lot_key(r["symbol"])
     ])
@@ -187,10 +194,21 @@ def symbol_table(data_dir: Path) -> pd.DataFrame:
             "prices": count, "latest_price": latest_price, "latest_date": latest_date,
             "scenario_prices": overrides.get(symbol, []),
             "held_by": holders.get(symbol, []), "no_fetch": symbol in marked,
+            "no_auto": symbol in by_hand,
         })
     columns = ["symbol", "name", "allocation", "allocation_sets", "prices",
-               "latest_price", "latest_date", "scenario_prices", "held_by", "no_fetch"]
+               "latest_price", "latest_date", "scenario_prices", "held_by", "no_fetch", "no_auto"]
     return pd.DataFrame(records, columns=columns)
+
+
+def unknown(data_dir: Path, symbols: Iterable[str]) -> set[str]:
+    """Those of ``symbols`` the data repo doesn't name anywhere: not in
+    ``securities.csv`` or ``allocations.csv``, with no shared ``prices/``
+    file, and on no lot (#852). A fetch or research that names one marks it
+    ``no_auto`` (:func:`fill_names`). CASH, CD and lot keys are never new."""
+    named = {*known_symbols(data_dir), *_holders(data_dir / "scenarios"),
+             *(r.get("symbol", "") for r in _read(data_dir / SECURITIES)[1])}
+    return {s for s in symbols if s not in named and s not in NO_PRICE_SYMBOLS and not is_lot_key(s)}
 
 
 def parse_weights(specs: list[str]) -> dict[str, str]:
@@ -235,6 +253,8 @@ class SymbolAdded:
     """A ``securities.csv`` row was written."""
     weighted: bool
     """``allocations.csv`` rows were written."""
+    auto: str | None = None
+    """``"cleared"`` or ``"set"`` when the ``no_auto`` mark changed (#852)."""
 
 
 def _write_atomic(path: Path, header: list[str], rows: list[dict[str, str]]) -> Path:
@@ -264,41 +284,40 @@ def _appended(
 def add_symbol(
     data_dir: Path, symbol: str, *, name: str | None = None,
     weights: Mapping[str, str] | None = None, as_of: str | None = None,
-    replace: bool = False, no_fetch: bool = False,
+    replace: bool = False, no_fetch: bool = False, no_auto: bool | None = None,
 ) -> SymbolAdded:
     """Name ``symbol`` in ``securities.csv`` and give it one set of weights in
     ``allocations.csv``. Either may be left out; neither file is touched for
     what isn't given. Raises ``ValueError``, writing nothing, when a row would
-    not load (a duplicate name, a set that doesn't add up to 100%, a second set
+    not load (a second name, a set that doesn't add up to 100%, a second set
     for the same ``as_of``). With ``replace``, a set already written for the
     same ``as_of`` is replaced instead of refused. ``no_fetch`` marks the
-    new ``securities.csv`` row (#640), with or without a name."""
+    ``securities.csv`` row (#640), with or without a name.
+
+    ``no_auto`` (#852) True marks the row, adding it when absent; False
+    clears a mark already there, as ``sim symbol add`` does, the one way a
+    symbol joins the background builder's schedules (Bob); None, for a
+    research writing weights, leaves it as it is."""
     symbol = normalize_symbol(symbol)
     if as_of and not weights:
         raise ValueError("--as-of dates a set of weights; give the weights too")
     writes: list[_Write] = []
-
-    if name or no_fetch:
-        path = data_dir / SECURITIES
-        row = {"symbol": symbol, "name": (name or "").strip(), **({NO_FETCH: "1"} if no_fetch else {})}
-        header, old, rows = _appended(path, _SECURITY_COLUMNS, [row])
-        if no_fetch and NO_FETCH not in header:
-            header = [*header, NO_FETCH]
-        existing = next((r for r in old if r.get("symbol") == symbol), None)
-        if existing is not None:
-            raise ValueError(f"{symbol} is already in {SECURITIES}, named {existing.get('name')!r}")
-        issues: list[str] = []
-        _validate_securities(rows, issues)
-        if issues:
-            raise ValueError("; ".join(issues))
-        writes.append((path, header, rows))
+    path = data_dir / SECURITIES
+    existing = next((r for r in _read(path)[1] if r.get("symbol") == symbol), None)
+    if name and existing is not None and existing.get("name"):
+        raise ValueError(f"{symbol} is already in {SECURITIES}, named {existing.get('name')!r}")
+    was_by_hand = existing is not None and (existing.get(NO_AUTO) or "") == "1"
+    security = _security_write(data_dir, symbol, name=name or None, no_fetch=True if no_fetch else None,
+                               no_auto=no_auto)
+    if security is not None:
+        writes.append(security)
 
     if weights:
         writes.append(_weights_write(data_dir, symbol, weights, as_of, replace=replace))
 
     _write_all(writes)
-    return SymbolAdded(symbol, named=bool(name), weighted=bool(weights))
-
+    auto = "set" if no_auto and not was_by_hand else "cleared" if was_by_hand and no_auto is False else None
+    return SymbolAdded(symbol, named=bool(name), weighted=bool(weights), auto=auto)
 
 
 def _weights_write(
@@ -368,11 +387,14 @@ def _write_all(writes: list[_Write]) -> None:
         raise
 
 
-def fill_names(data_dir: Path, names: Mapping[str, str]) -> list[str]:
+def fill_names(data_dir: Path, names: Mapping[str, str], new: Set[str] = frozenset()) -> list[str]:
     """Give each symbol in ``names`` its name in ``securities.csv`` where it
     has none, adding its row when absent (#640). A name already there is
-    kept, and CASH, CD and lot keys are never named. Returns the symbols
-    named; a file that wouldn't load afterwards is left as it is."""
+    kept, and CASH, CD and lot keys are never named. A symbol in ``new``,
+    one the data repo didn't know before a fetch or research named it
+    (:func:`unknown`), gets a row marked ``no_auto``, named or not (#852).
+    Returns the symbols named; a file that wouldn't load afterwards is left
+    as it is."""
     path = data_dir / SECURITIES
     header, rows = _read(path)
     header = header or list(_SECURITY_COLUMNS)
@@ -380,11 +402,23 @@ def fill_names(data_dir: Path, names: Mapping[str, str]) -> list[str]:
         return []
     by_symbol = {(r.get("symbol") or "").strip(): r for r in rows}
     named = []
-    for symbol, name in sorted(names.items()):
-        name = " ".join((name or "").split())
-        if not name or symbol in registries.SYMBOL_ASSET_CLASS or is_lot_key(symbol):
+    changed = False
+    for symbol in sorted({*names, *new}):
+        if symbol in registries.SYMBOL_ASSET_CLASS or is_lot_key(symbol):
             continue
+        name = " ".join((names.get(symbol) or "").split())
         row = by_symbol.get(symbol)
+        if symbol in new:
+            if row is None:
+                row = by_symbol[symbol] = {"symbol": symbol, "name": ""}
+                rows.append(row)
+            if NO_AUTO not in header:
+                header = [*header, NO_AUTO]
+            if row.get(NO_AUTO) != "1":
+                row[NO_AUTO] = "1"
+                changed = True
+        if not name:
+            continue
         if row is None:
             row = by_symbol[symbol] = {"symbol": symbol, "name": ""}
             rows.append(row)
@@ -392,7 +426,7 @@ def fill_names(data_dir: Path, names: Mapping[str, str]) -> list[str]:
             continue
         row["name"] = name
         named.append(symbol)
-    if not named:
+    if not named and not changed:
         return []
     issues: list[str] = []
     _validate_securities(rows, issues)
@@ -404,10 +438,11 @@ def fill_names(data_dir: Path, names: Mapping[str, str]) -> list[str]:
 
 def _security_write(
     data_dir: Path, symbol: str, *, name: str | None, no_fetch: bool | None,
+    no_auto: bool | None = None,
 ) -> _Write | None:
-    """``securities.csv`` with ``symbol``'s name and ``no_fetch`` mark changed
-    (``None`` leaves one as it is), checked as the loader checks it; None when
-    nothing would change."""
+    """``securities.csv`` with ``symbol``'s name, ``no_fetch`` mark (#640) and
+    ``no_auto`` mark (#852) changed (``None`` leaves one as it is), checked as
+    the loader checks it; None when nothing would change."""
     path = data_dir / SECURITIES
     header, rows = _read(path)
     header = header or list(_SECURITY_COLUMNS)
@@ -415,19 +450,23 @@ def _security_write(
         raise ValueError(f"{SECURITIES} has no symbol or name column")
     row = next((r for r in rows if r.get("symbol") == symbol), None)
     if row is None:
-        if not name and not no_fetch:
+        if not name and not no_fetch and not no_auto:
             return None  # an unnamed, fetched symbol needs no row
         row = {"symbol": symbol, "name": ""}
         rows.append(row)
     before = dict(row)
     if name is not None:
         row["name"] = name.strip()
-    if no_fetch is not None:
-        if no_fetch and NO_FETCH not in header:
-            header = [*header, NO_FETCH]
-        if NO_FETCH in header:
-            row[NO_FETCH] = "1" if no_fetch else "0"
-    if row == before and path.exists():
+    for column, mark in ((NO_FETCH, no_fetch), (NO_AUTO, no_auto)):
+        if mark is None:
+            continue
+        if mark and column not in header:
+            header = [*header, column]
+        if column in header:
+            row[column] = "1" if mark else "0"
+    # A mark never set reads as 0 whether blank or written: no change.
+    if {k: v or "0" for k, v in row.items()} == {k: v or "0" for k, v in before.items()} \
+            and set(row) == set(before) and path.exists():
         return None
     issues: list[str] = []
     _validate_securities(rows, issues)
