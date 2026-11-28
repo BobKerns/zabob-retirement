@@ -38,8 +38,8 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FetchResult", "PRICE_FILE_PREFIX", "PRICE_PROVIDERS", "PriceProvider", "PriceUse",
-    "YahooProvider", "check_prices", "default_since", "fetch_prices", "format_price",
-    "known_symbols", "merge_price_rows", "month_end_closes", "price_files", "price_history",
+    "YahooProvider", "check_prices", "default_since", "fetch_line", "fetch_prices", "format_price",
+    "known_symbols", "merge_price_rows", "month_end_closes", "no_fetch_warning", "price_files", "price_history",
     "price_summary", "prices_in_use",
 ]
 
@@ -305,6 +305,26 @@ def fetch_prices(
             prices_dir.mkdir(parents=True, exist_ok=True)
             _write_price_file(path, merged)
     return results
+
+
+def no_fetch_warning(symbol: str) -> str:
+    """What a fetch of a symbol marked ``no_fetch`` says before it goes
+    ahead (#640), at the command line and in symbols.ipynb (#839)."""
+    return (f"warning: {symbol} is marked no_fetch in securities.csv; going ahead since "
+            f"you named it (sim symbol edit {symbol} --may-fetch clears the mark)")
+
+
+def fetch_line(result: FetchResult) -> str:
+    """One fetched symbol as ``sim prices fetch`` reports it, and
+    symbols.ipynb's fetch too (#839): what was added or changed and the
+    latest close, or the error."""
+    if result.error:
+        return f"{result.symbol}: {result.error}"
+    added = f"{result.added} added" + (f", {result.changed} changed" if result.changed else "")
+    if result.latest is None:
+        return f"{result.symbol}: {added}"
+    day, price = result.latest
+    return f"{result.symbol}: {added} (latest {format_price(price)} on {day})"
 
 
 def default_since(earliest_start: date | None, today: date) -> date:

@@ -417,3 +417,22 @@ def test_symbols_read_from_the_files_are_upper_cased(test_data_dir: Path, add_ac
     (test_data_dir / "securities.csv").write_text("symbol,name\n" "qqq,Q\n", encoding="utf-8")
     assert prices.prices_in_use(test_data_dir / "scenarios").symbols == ["AAA"]
     assert prices.known_symbols(test_data_dir) == ["QQQ"]
+
+
+def test_show_command_charts_a_symbols_prices(test_data_dir: Path, tmp_path: Path) -> None:
+    (test_data_dir / "prices").mkdir(exist_ok=True)
+    (test_data_dir / "prices" / "security_price__QQQ.csv").write_text(QQQ_PRICES, encoding="utf-8")
+    chart = tmp_path / "qqq.svg"
+    runner = CliRunner()
+    drawn = runner.invoke(main, ["sim", "prices", "show", "QQQ", "--graph-file", str(chart),
+                                 "--data-dir", str(test_data_dir)])
+    assert drawn.exit_code == 0, drawn.output
+    assert "<svg" in chart.read_text(encoding="utf-8") and "QQQ prices" not in drawn.output
+    both = runner.invoke(main, ["sim", "prices", "show", "QQQ", "--graph-file", str(chart), "--table",
+                                "--data-dir", str(test_data_dir)])
+    assert both.exit_code == 0 and "QQQ prices" in both.output
+    every = runner.invoke(main, ["sim", "prices", "show", "--graph", "--data-dir", str(test_data_dir)])
+    assert every.exit_code == 1 and "--graph and --graph-file need a SYMBOL" in every.output
+    machine = runner.invoke(main, ["sim", "prices", "show", "QQQ", "--graph", "--json",
+                                   "--data-dir", str(test_data_dir)])
+    assert machine.exit_code == 2 and "--json prints the data alone" in machine.output

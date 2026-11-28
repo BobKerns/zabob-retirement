@@ -29,6 +29,10 @@ Several views also have terminal equivalents that need no notebook or kernel:
 | the lots in an account | `analysis sim account holdings <account>` |
 | the portfolio by asset class (`accounts.ipynb`'s pie) | `analysis sim allocation [--by GROUP] [--graph]` |
 | the accounts holding a symbol | `analysis sim account holders <symbol>` |
+| every symbol with its name, allocation, prices and holders (`symbols.ipynb`) | `sim symbol list` |
+| one symbol's prices as a chart and a table, with its research report (`symbols.ipynb`) | `sim symbol show SYMBOL [--graph]`, `sim prices show SYMBOL [--graph]` |
+| fetching a symbol's prices, filling in older history (`symbols.ipynb`) | `sim prices fetch SYMBOL [--since DATE] [--refresh] [--dry-run]` |
+| lots whose balance disagrees with quantity × price (`symbols.ipynb`) | `sim prices check` |
 | chains, as a table and one chain at a time as a flowchart | `analysis sim chain list`, `analysis sim chain show CHAIN [--graph \| --mermaid]` |
 | scheduled transactions | `analysis sim scheduled list` |
 | one-time transfers | `analysis sim transfer list` |

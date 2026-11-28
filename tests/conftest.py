@@ -1318,6 +1318,18 @@ def qqq_prices(test_data_dir: Path) -> Path:
 
 
 @pytest.fixture(scope="function")
+def qqq_research(qqq_prices: Path) -> Path:
+    """``qqq_prices``, and three QQQ research bundles with report pages:
+    2026-10-01, 2026-11-02 and a second run that day, 2026-11-02-2, the
+    latest. Returns the latest report page."""
+    for bundle in ("2026-10-01", "2026-11-02-2", "2026-11-02"):
+        folder = qqq_prices / "research" / "QQQ" / bundle
+        folder.mkdir(parents=True)
+        (folder / "report.html").write_text(f"<html><body>QQQ {bundle}</body></html>", encoding="utf-8")
+    return qqq_prices / "research" / "QQQ" / "2026-11-02-2" / "report.html"
+
+
+@pytest.fixture(scope="function")
 def scenario_own_prices(retire_alice_csv: Callable[[str], Path], add_account_value: Callable[..., None]) -> None:
     """retire_alice gets its own prices/ file for QQQX, which the shared prices/
     lacks, and a Roth_Alice lot holding 10 shares of it."""
