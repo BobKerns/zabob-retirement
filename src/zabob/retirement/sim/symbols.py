@@ -27,7 +27,8 @@ from zabob.retirement.sim.dates import month_end_iso
 from zabob.retirement.sim.loader import _validate_allocations, _validate_securities
 
 __all__ = [
-    "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "allocation_sets", "delete_symbol", "edit_symbol",
+    "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "allocation_sets", "clear_no_auto_for_new_lots",
+    "delete_symbol", "edit_symbol", "lot_holders",
     "fetch_text", "has_weights", "holders", "latest_set", "leftovers", "no_fetch_symbols",
     "normalize_symbol", "parse_weights", "plan_delete", "security_name", "symbol_table", "unknown",
     "weights_text",
@@ -211,6 +212,28 @@ def unknown(data_dir: Path, symbols: Iterable[str]) -> set[str]:
     return {s for s in symbols if s not in named and s not in NO_PRICE_SYMBOLS and not is_lot_key(s)}
 
 
+def lot_holders(data_dir: Path) -> dict[str, set[str]]:
+    """Symbol to the lots that name it, in every scenario: what
+    :func:`clear_no_auto_for_new_lots` compares before and after an edit."""
+    return {symbol: set(lots) for symbol, lots in _holders(data_dir / "scenarios").items()}
+
+
+def clear_no_auto_for_new_lots(data_dir: Path, before: Mapping[str, Set[str]]) -> list[str]:
+    """Clear ``no_auto`` (#852) on each symbol a lot was given since
+    ``before`` (:func:`lot_holders`): putting a symbol on a lot means keeping
+    it, so its prices and research go on the schedules, as after ``sim
+    symbol add`` (Bob). A symbol a lot already held keeps its mark, so one
+    marked on purpose stays marked. Returns the symbols cleared."""
+    marked = no_auto_symbols(data_dir)
+    if not marked:
+        return []
+    now = lot_holders(data_dir)
+    given = sorted(s for s in marked if now.get(s, set()) - set(before.get(s, ())))
+    for symbol in given:
+        edit_symbol(data_dir, symbol, no_auto=False)
+    return given
+
+
 def parse_weights(specs: list[str]) -> dict[str, str]:
     """``CLASS=PERCENT`` arguments to ``{asset_class: weight}``, each weight in
     its CSV form (``60%``). The ``%`` may be left off on the command line."""
@@ -295,8 +318,8 @@ def add_symbol(
     ``securities.csv`` row (#640), with or without a name.
 
     ``no_auto`` (#852) True marks the row, adding it when absent; False
-    clears a mark already there, as ``sim symbol add`` does, the one way a
-    symbol joins the background builder's schedules (Bob); None, for a
+    clears a mark already there, as ``sim symbol add`` does, putting the
+    symbol on the background builder's schedules (Bob); None, for a
     research writing weights, leaves it as it is."""
     symbol = normalize_symbol(symbol)
     if as_of and not weights:
@@ -489,7 +512,7 @@ class SymbolEdited:
 
 def edit_symbol(
     data_dir: Path, symbol: str, *, name: str | None = None, no_fetch: bool | None = None,
-    weights: Mapping[str, str] | None = None, as_of: str | None = None,
+    weights: Mapping[str, str] | None = None, as_of: str | None = None, no_auto: bool | None = None,
 ) -> SymbolEdited:
     """Change ``symbol``: its ``securities.csv`` name (``""`` clears it) and
     ``no_fetch`` mark (#640), and, with ``weights``, a set of weights in
@@ -504,7 +527,8 @@ def edit_symbol(
     if as_of is not None and not weights:
         raise ValueError("--as-of dates a set of weights; give the weights too")
     writes: list[_Write] = []
-    if (security := _security_write(data_dir, symbol, name=name, no_fetch=no_fetch)) is not None:
+    if (security := _security_write(data_dir, symbol, name=name, no_fetch=no_fetch,
+                                    no_auto=no_auto)) is not None:
         writes.append(security)
     when, replaced = None, False
     if weights:

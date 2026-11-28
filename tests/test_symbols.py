@@ -191,7 +191,7 @@ def test_add_never_fetch_marks_the_row_and_fetches_nothing(test_data_dir: Path, 
 
 
 def test_add_clears_no_auto_and_no_auto_sets_it(test_data_dir: Path, load_test_copy) -> None:
-    # #852: adding is the one way onto the builder's schedules.
+    # #852: adding puts it on the builder's schedules.
     (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nNEWX,New fund,1\n", encoding="utf-8")
     result = _sim(test_data_dir, "add", "NEWX", "--no-fetch")
     assert result.exit_code == 0, result.output
@@ -209,6 +209,28 @@ def test_add_clears_no_auto_and_no_auto_sets_it(test_data_dir: Path, load_test_c
     assert _sim(test_data_dir, "edit", "NEWX", "--weight", "bond=100%").exit_code == 0
     assert "NEWX" in prices.no_auto_symbols(test_data_dir)
     assert "marked no_auto" in _sim(test_data_dir, "edit", "NEWX", "--name", "Renamed").output
+
+
+def test_putting_a_symbol_on_a_lot_clears_no_auto_but_a_held_one_keeps_it(
+    test_data_dir: Path, add_account_value,
+) -> None:
+    # #852 (Bob): a symbol on a lot is one kept; one already held stays marked on purpose.
+    add_account_value("Asset_Roth_Alice", lot="held", symbol="KEPT", opening_balance="1.00")
+    (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nKEPT,,1\nNEWX,New fund,1\n",
+                                                   encoding="utf-8")
+    result = CliRunner().invoke(main, ["sim", "account", "lot", "add", "Asset_Roth_Alice", "fresh",
+                                       "--symbol", "NEWX", "--opening-balance", "100", "--subkind", "roth_ira",
+                                       "--scenario", "retire_alice", "--data-dir", str(test_data_dir)],
+                                terminal_width=200)
+    assert result.exit_code == 0, result.output
+    assert "NEWX: no_auto cleared in securities.csv, since a lot now holds it" in result.output
+    assert prices.no_auto_symbols(test_data_dir) == {"KEPT"}
+    # An edit that leaves the symbols where they were clears nothing.
+    edited = CliRunner().invoke(main, ["sim", "account", "lot", "edit", "Asset_Roth_Alice", "held",
+                                       "--opening-balance", "2.00", "--scenario", "retire_alice",
+                                       "--data-dir", str(test_data_dir)], terminal_width=200)
+    assert edited.exit_code == 0, edited.output
+    assert prices.no_auto_symbols(test_data_dir) == {"KEPT"}
 
 
 def test_add_names_a_symbol_whose_row_has_no_name(test_data_dir: Path) -> None:

@@ -6808,6 +6808,7 @@ def _scenario_edit(
     scenario from one; ``repair`` lets the edit fix a scenario that doesn't
     load yet."""
     scenario = _resolve_scenario(data_dir, scenario, remember=remember).name
+    held = symbols.lot_holders(data_dir)
     try:
         with staged_edit(data_dir, scenario, template_parent=template_parent,
                          repair=repair) as edit:
@@ -6833,6 +6834,15 @@ def _scenario_edit(
         raise click.ClickException("; ".join(exc.issues)) from None
     for warning in edit.warnings:
         click.echo(f"WARN: {warning}", err=True)  # ADR-004 §6's format
+    # #852: a symbol put on a lot is one to keep, so it joins the schedules.
+    try:
+        cleared = symbols.clear_no_auto_for_new_lots(data_dir, held)
+    except ValueError as exc:  # securities.csv that wouldn't load: the edit stands
+        click.echo(f"warning: no_auto not cleared in securities.csv: {exc}", err=True)
+        cleared = []
+    for symbol in cleared:
+        click.echo(f"{symbol}: no_auto cleared in securities.csv, since a lot now holds it: the "
+                   "background builder fetches and researches it from now on")
 
 
 def _echo_rejected(exc: EditRejected) -> None:
@@ -17014,7 +17024,7 @@ def symbol_add_command(
     Adding is how a symbol joins the background builder's daily price fetch
     and monthly research (#852). A fetch or research that names a symbol the
     data repo didn't know marks it no_auto, keeping it off them; adding it
-    clears the mark, and --no-auto sets it.
+    clears the mark (as putting it on a lot does), and --no-auto sets it.
     """
     data = _resolve_data_dir(data_dir)
     guided = symbol is None

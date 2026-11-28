@@ -219,7 +219,8 @@ def no_auto_symbols(data_dir: Path) -> set[str]:
     so only a request that names them fetches or researches them, never the
     background builder's schedule or a fetch with none named. Unlike
     ``no_fetch``, nothing warns when one is named, and the notebook charts
-    them. ``sim symbol add`` clears the mark."""
+    them. ``sim symbol add`` clears the mark, as does putting the symbol on
+    a lot (``symbols.clear_no_auto_for_new_lots``)."""
     return _marked(data_dir, "no_auto")
 
 

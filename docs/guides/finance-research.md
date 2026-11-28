@@ -195,7 +195,7 @@ asks the builder to research one symbol next, at any hour
 notebook shows the report once it is merged into `main`, while its kernel
 runs. A symbol the data repo didn't know, researched or fetched by name,
 is marked `no_auto` so the builder doesn't take it up monthly after; `sim
-symbol add SYMBOL` puts it on the schedule.
+symbol add SYMBOL`, or putting it on a lot, puts it on the schedule.
 
 The run reads web pages nobody vetted, so a page with instructions hidden
 in it must not be able to act on your computer. The run is confined:
