@@ -388,3 +388,84 @@ def test_guided_edit_asks_again_for_a_month_that_does_not_parse(test_data_dir: P
     assert result.exit_code == 0, result.output
     assert "'2040' is not a YYYY-MM month" in result.output
     assert _allocations(test_data_dir) == ["TGT,2040-01,bond,100%"]
+
+
+def test_allocation_sets_lists_every_set_latest_first(test_data_dir: Path) -> None:
+    (test_data_dir / "allocations.csv").write_text(
+        "symbol,as_of,asset_class,weight\nQQQ,2025-06,stock_us,100%\nQQQ,2026-10,stock_us,95%\n"
+        "QQQ,2026-10,cash,5%\nABCDX,,bond,100%\n", encoding="utf-8")
+    assert symbols.allocation_sets(test_data_dir, "QQQ") == [
+        ("2026-10", [("stock_us", "95%"), ("cash", "5%")]), ("2025-06", [("stock_us", "100%")])]
+    assert symbols.allocation_sets(test_data_dir, "NOPE") == []
+
+
+def test_latest_report_takes_the_newest_bundle_with_a_page(qqq_research: Path) -> None:
+    from zabob.retirement.sim import research
+
+    data = qqq_research.parents[3]
+    assert research.latest_report(data, "QQQ") == qqq_research
+    # A newer bundle with no page (a run that failed) is passed over.
+    (data / "research" / "QQQ" / "2026-11-03").mkdir()
+    assert research.latest_report(data, "QQQ") == qqq_research
+    assert research.latest_report(data, "ABCDX") is None
+
+
+def test_show_gives_name_allocations_holders_prices_and_research(
+    qqq_research: Path, priced_lots: None,
+) -> None:
+    data = qqq_research.parents[3]
+    (data / "allocations.csv").write_text(
+        "symbol,as_of,asset_class,weight\nQQQ,2025-06,stock_us,100%\nQQQ,2026-10,stock_us,95%\n"
+        "QQQ,2026-10,cash,5%\n", encoding="utf-8")
+    result = _sim(data, "show", "qqq")
+    assert result.exit_code == 0, result.output
+    out = result.output
+    assert "QQQ: Nasdaq 100" in out
+    assert out.index("stock_us 95%, cash 5%") < out.index("stock_us 100%")  # latest first
+    assert "held by: no lot" in out
+    assert "prices: 3, 2025-12-31 to 2026-10-13; latest 609.00, +5.0% since month-end" in out
+    assert f"research: {qqq_research}" in out
+    assert "start after" not in out  # 2025-12-31 is before retire_alice's 2026-05 start
+    held = _sim(data, "show", "AAA")
+    assert held.exit_code == 0, held.output
+    assert "retire_alice: Asset_Roth_Alice (ok)" in held.output
+    assert "allocation: none" in held.output and "research: none; `sim symbol research AAA`" in held.output
+
+
+def test_show_says_how_to_fill_in_prices_that_start_after_the_scenario(test_data_dir: Path) -> None:
+    (test_data_dir / "prices").mkdir(exist_ok=True)
+    (test_data_dir / "prices" / "security_price__LATE.csv").write_text(
+        "effective_date,price\n2026-08-31,10.00\n", encoding="utf-8")
+    result = _sim(test_data_dir, "show", "LATE")
+    assert result.exit_code == 0, result.output
+    assert "the prices start after retire_alice's start (2026-05-01)" in result.output
+    assert "`sim prices fetch LATE --since 2025-12-01`" in result.output
+
+
+def test_show_refuses_an_unknown_symbol(test_data_dir: Path) -> None:
+    result = _sim(test_data_dir, "show", "NOPE")
+    assert result.exit_code == 1 and "`sim symbol add NOPE` adds it" in result.output
+
+
+def test_show_json_has_the_symbol_its_allocations_and_holders(qqq_research: Path) -> None:
+    import json
+
+    data = qqq_research.parents[3]
+    result = _sim(data, "show", "QQQ", "--json")
+    assert result.exit_code == 0, result.output
+    tables = json.loads(result.output[result.output.index("{"):])["tables"]
+    row = tables["symbol"]["rows"][0]
+    assert (row["name"], row["prices"], row["report"]) == ("Nasdaq 100", 3, str(qqq_research))
+    assert tables["allocations"]["rows"] == [] and tables["held_by"]["rows"] == []
+
+
+def test_show_graph_file_draws_the_prices_since(qqq_prices: Path, tmp_path: Path) -> None:
+    chart = tmp_path / "qqq.png"
+    result = _sim(qqq_prices, "show", "QQQ", "--since", "2026-09-01", "--graph-file", str(chart))
+    assert result.exit_code == 0, result.output
+    assert chart.read_bytes().startswith(b"\x89PNG")
+    assert "prices: 3" not in result.output  # the chart alone, without --table
+    both = _sim(qqq_prices, "show", "QQQ", "--graph-file", str(chart), "--table")
+    assert both.exit_code == 0 and "prices: 3" in both.output
+    none = _sim(qqq_prices, "show", "ABCDX", "--graph-file", str(chart))
+    assert none.exit_code == 1 and "no prices for ABCDX" in none.output

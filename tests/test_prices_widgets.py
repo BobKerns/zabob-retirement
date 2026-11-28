@@ -1,22 +1,31 @@
-"""The prices section of accounts.ipynb (#436): the price check, the symbol
-table and one symbol's price history, read as the CLI reads them."""
+"""symbols.ipynb (#436, #839): the price check, the symbol table and one
+symbol's price history, with its research report and a price fetch, read
+as the CLI reads them."""
 
 from __future__ import annotations
 
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 
 import matplotlib
 import numpy as np
+import pytest
 
 matplotlib.use("Agg")
 
+from zabob.retirement.jupyter import server
 from zabob.retirement.sim.connection import ScenarioConnection
+from zabob.retirement.sim.notebook_ui import prices_widgets
 from zabob.retirement.sim.notebook_ui.prices_widgets import (
+    fetch_widget,
     price_check_view,
     price_check_widget,
     price_history_figure,
     price_history_widget,
+    report_frame,
+    research_widget,
+    served_url,
     symbol_table_view,
     symbol_table_widget,
 )
@@ -63,19 +72,28 @@ def test_symbol_table_names_each_symbol_with_its_prices(
     assert len(symbol_table_widget(test_retire_alice_scenario).children) == 1
 
 
-def test_history_widget_offers_the_symbols_with_prices_and_limits_by_date(
+def test_history_widget_offers_every_symbol_and_limits_by_date(
     qqq_prices: Path, test_retire_alice_scenario: ScenarioConnection,
 ) -> None:
     widget = price_history_widget(test_retire_alice_scenario)
-    selectors, _out = widget.children
+    selectors, out, research, fetch = widget.children
     picker, since = selectors.children
-    assert list(picker.options) == [("QQQ - Nasdaq 100", "QQQ")]
+    # ABCDX has no prices yet: offered, so Fetch can get them (#839).
+    assert ("QQQ - Nasdaq 100", "QQQ") in picker.options
+    assert ("ABCDX - A fund", "ABCDX") in picker.options
+    assert not any(value in ("CASH", "CD") for _label, value in picker.options)
     since.value = date(2026, 10, 1)  # must not raise
     since.value = date(2030, 1, 1)  # nothing that late: says so
+    picker.value = "ABCDX"  # no prices: says so
+    assert fetch.get_title(0) == "Fetch prices (sim prices fetch)"
+    assert "sim symbol research ABCDX" in research.children[0].children[0].value
 
 
-def test_history_widget_says_so_with_no_prices(test_retire_alice_scenario: ScenarioConnection) -> None:
-    assert len(price_history_widget(test_retire_alice_scenario).children) == 1
+def test_history_widget_says_so_with_no_symbols(tmp_path: Path) -> None:
+    class _Source:
+        data_dir = tmp_path
+
+    assert len(price_history_widget(_Source()).children) == 1  # ty: ignore[invalid-argument-type] - a stand-in
 
 
 def test_history_figure_draws_every_stored_price(qqq_prices: Path) -> None:
@@ -91,3 +109,114 @@ def test_symbol_table_counts_a_scenarios_own_prices_as_present(
 ) -> None:
     frame = symbol_table_view(test_retire_alice_scenario)
     assert frame.loc["QQQX", "prices"] == "0 (own file in retire_alice)"  # not "none", so not red
+
+
+class _FakeProvider:
+    name = "fake"
+    names = {"ABCDX": "A Fund From The Provider"}
+
+    def closes(self, symbol, start, end):  # noqa: ARG002
+        return [(date(2024, 12, 31), Decimal("9.50")), (date(2025, 1, 31), Decimal("10.00"))]
+
+
+@pytest.fixture
+def fake_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(prices.PRICE_PROVIDERS, "yahoo", _FakeProvider)
+
+
+def _fetch_parts(widget):
+    (since, provider), (refresh, dry_run, go), out = (*widget.children[0].children,), \
+        (*widget.children[1].children,), widget.children[2]
+    return since, provider, refresh, dry_run, go, out
+
+
+def test_fetch_widget_matches_the_fetch_commands_options_and_default(
+    qqq_prices: Path, test_retire_alice_scenario: ScenarioConnection,
+) -> None:
+    since, provider, refresh, dry_run, go, _out = _fetch_parts(
+        fetch_widget(test_retire_alice_scenario, lambda: "QQQ", lambda: None))
+    # retire_alice and base start 2026-05: the December before that year, as `sim prices fetch`.
+    assert since.value == date(2025, 12, 1)
+    assert provider.value == "yahoo" and "yahoo" in provider.options
+    assert (refresh.value, dry_run.value, go.description) == (False, False, "Fetch")
+
+
+def test_fetch_widget_fills_in_older_history_and_redraws(
+    fake_provider: None, qqq_prices: Path, test_retire_alice_scenario: ScenarioConnection,
+) -> None:
+    redrawn = []
+    since, _provider, _refresh, dry_run, go, _out = _fetch_parts(
+        fetch_widget(test_retire_alice_scenario, lambda: "ABCDX", lambda: redrawn.append(True)))
+    since.value = date(2024, 12, 1)
+    dry_run.value = True
+    go.click()
+    assert not (qqq_prices / "prices" / "security_price__ABCDX.csv").exists() and not redrawn
+    dry_run.value = False
+    go.click()
+    history = prices.price_history(qqq_prices / "prices", "ABCDX")
+    assert history is not None and list(history["effective_date"]) == [date(2024, 12, 31), date(2025, 1, 31)]
+    assert redrawn == [True]
+    # securities.csv already names ABCDX: the provider's name doesn't replace it.
+    assert "ABCDX,A fund" in (qqq_prices / "securities.csv").read_text(encoding="utf-8")
+
+
+def _servers(monkeypatch: pytest.MonkeyPatch, root: Path, url: str = "http://127.0.0.1:8888/user/alice/") -> None:
+    found = server.Server(url=url, token="t", root_dir=root.resolve(), pid=1, port=8888)
+    monkeypatch.setattr(server, "running", lambda: [found])
+
+
+def test_served_url_is_the_files_route_of_the_server_serving_the_notebook(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    report = tmp_path / "data" / "research" / "QQQ" / "2026-11-02" / "report.html"
+    report.parent.mkdir(parents=True)
+    report.write_text("<html></html>", encoding="utf-8")
+    (tmp_path / "notebooks").mkdir()
+    _servers(monkeypatch, tmp_path)
+    assert served_url(report, cwd=tmp_path / "notebooks") == (
+        "/user/alice/files/data/research/QQQ/2026-11-02/report.html")
+    # A server whose root holds the notebook but not the data repo can't serve it.
+    _servers(monkeypatch, tmp_path / "notebooks")
+    assert served_url(report, cwd=tmp_path / "notebooks") is None
+
+
+def test_served_url_reaches_through_a_symlinked_data_repo(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    real = tmp_path / "elsewhere" / "research" / "QQQ" / "d"
+    real.mkdir(parents=True)
+    (real / "report.html").write_text("<html></html>", encoding="utf-8")
+    (tmp_path / "repo" / "notebooks").mkdir(parents=True)
+    (tmp_path / "repo" / "data").symlink_to(tmp_path / "elsewhere")
+    _servers(monkeypatch, tmp_path / "repo", "http://localhost:8888/")
+    report = tmp_path / "repo" / "data" / "research" / "QQQ" / "d" / "report.html"
+    assert served_url(report, cwd=tmp_path / "repo" / "notebooks") == "/files/data/research/QQQ/d/report.html"
+
+
+def test_research_widget_links_where_served_and_offers_a_button_elsewhere(
+    qqq_research: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(prices_widgets, "served_url", lambda _p: "/files/report.html")
+    linked = research_widget(qqq_research, "QQQ").children[0].children
+    assert 'href="/files/report.html" target="_blank"' in linked[0].value
+    assert [w.description for w in linked[1:]] == ["Show here"]
+
+    monkeypatch.setattr(prices_widgets, "served_url", lambda _p: None)
+    monkeypatch.delenv("ZABOB_HUB_LOGIN", raising=False)
+    opened = []
+    monkeypatch.setattr(prices_widgets.webbrowser, "open", opened.append)
+    local = research_widget(qqq_research, "QQQ").children[0].children
+    assert str(qqq_research) in local[0].value
+    local[1].click()
+    assert opened == [qqq_research.as_uri()]
+
+    # Under the hub the browser is on another machine: no button that opens one here.
+    monkeypatch.setenv("ZABOB_HUB_LOGIN", "alice")
+    hub = research_widget(qqq_research, "QQQ").children[0].children
+    assert [w.description for w in hub[1:]] == ["Show here"]
+    hub[1].value = True  # shows it inline; must not raise
+
+
+def test_report_frame_is_sandboxed_and_opens_links_in_a_new_tab(qqq_research: Path) -> None:
+    frame = report_frame(qqq_research)
+    assert frame.startswith('<div><iframe sandbox="allow-popups allow-popups-to-escape-sandbox"')
+    assert "allow-scripts" not in frame
+    assert "&lt;base target=&quot;_blank&quot;&gt;" in frame and "QQQ 2026-11-02-2" in frame

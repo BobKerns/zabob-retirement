@@ -175,7 +175,7 @@ from zabob.retirement.sim.staging import (
 from zabob.retirement.sim.life_table import equivalent_multiplier, table_file
 from zabob.retirement.sim.dates import (
     MONTH_FORMAT_HINT, is_full_date, is_marker_name, is_month_or_date, month_before, month_end_iso, parse_day,
-    parse_relative_date, parse_vary_date,
+    parse_month, parse_relative_date, parse_vary_date,
 )
 from zabob.retirement.sim.lineage import (
     MIXIN_BASE,
@@ -15681,12 +15681,7 @@ def _fetch_prices(
             continue
         if r.error:
             failed += 1
-            click.echo(f"{r.symbol}: {r.error}", err=True)
-            continue
-        assert r.latest is not None  # set whenever there is no error
-        day, price = r.latest
-        change = f"{r.added} added" + (f", {r.changed} changed" if r.changed else "")
-        click.echo(f"{r.symbol}: {change} (latest {prices.format_price(price)} on {day})")
+        click.echo(prices.fetch_line(r), err=r.error is not None)
     if not dry_run:
         found = {r.symbol: r.name for r in results if r.name and r.error is None}
         for symbol in prices.fill_names(data, found):
@@ -15705,14 +15700,24 @@ def _note_stale_prices(data: Path) -> None:
                    "see sim builder status", err=True)
 
 
+def _draw_price_history(history: pd.DataFrame, symbol: str, graph_file: Path | None) -> None:
+    """``symbol``'s stored prices as symbols.ipynb charts them (#839)."""
+    from zabob.retirement.sim.price_charts import price_history_figure
+
+    _draw_figure(price_history_figure(history, symbol), graph_file, f"prices-{symbol}-")
+
+
 @prices_group_command.command("show")
 @click.argument("symbols", type=completion.SYMBOL, nargs=-1)
 @click.option("--since", "since_text", default=None, metavar="YYYY-MM-DD",
               help="With SYMBOLS, show only prices from this date on.")
 @click.option("--data-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
               default=None, help="Data repo (default: the one `sim switch` shows)")
+@_graph_options("each SYMBOL's prices as the notebook's chart", after="the tables",
+                file_note=" (the first SYMBOL's)")
 @output.output_options
-def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_dir: Path | None) -> None:
+def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_dir: Path | None,
+                        as_graph: bool, graph_file: Path | None) -> None:
     """Show the prices stored in prices/.
 
     With no SYMBOLS, one row per symbol: how many prices are stored, the first
@@ -15721,10 +15726,12 @@ def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_d
     prices is shown in red if a lot holds it with a quantity (so its balance
     needs a price) or securities.csv or allocations.csv names it; a lot with
     only a balance needs none. With SYMBOLS, each one's
-    stored prices, a row per date, with the change from the row before.
+    stored prices, a row per date, with the change from the row before;
+    --graph charts them, as symbols.ipynb does (#839).
 
     These are the shared prices/ files; `sim symbol list` notes a scenario
-    with its own file for a symbol.
+    with its own file for a symbol. `sim symbol show SYMBOL` shows the rest
+    of what the data repo says about one.
     """
     from rich.console import Console
     from rich.table import Table
@@ -15736,9 +15743,12 @@ def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_d
     def change(v):
         return "" if v is None or pd.isna(v) else f"{v * 100:+.1f}%"
 
+    charted = as_graph or graph_file is not None
     if not symbols:
         if since_text:
             raise click.ClickException("--since needs a SYMBOL")
+        if charted:
+            raise click.ClickException("--graph and --graph-file need a SYMBOL")
         scenarios_dir = data / "scenarios"
         held = prices.prices_in_use(scenarios_dir).symbols if scenarios_dir.is_dir() else []
         frame = prices.price_summary(prices_dir, {*held, *prices.known_symbols(data)})
@@ -15770,6 +15780,8 @@ def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_d
         raise click.ClickException(f"--since {since_text!r} is not a YYYY-MM-DD date") from None
     missing = []
     histories: dict[str, output.Table] = {}
+    drawn = 0
+    _hold_tables()
     for symbol in _upper(symbols):
         history = prices.price_history(prices_dir, symbol, since)
         if history is None:
@@ -15777,6 +15789,9 @@ def prices_show_command(symbols: tuple[str, ...], since_text: str | None, data_d
             click.echo(f"{symbol}: no prices/security_price__{symbol}.csv; "
                        f"`sim prices fetch {symbol}` gets them", err=True)
             continue
+        if charted and len(history) and not (graph_file is not None and drawn):
+            _draw_price_history(history, symbol, graph_file)  # a file holds one chart: the first
+            drawn += 1
         if output.machine():
             histories[symbol] = history
             continue
@@ -17538,6 +17553,136 @@ def symbol_list_command(data_dir: Path | None) -> None:
         latest = f"{r.latest_price} ({r.latest_date})" if r.latest_date else ""
         table.add_row(r.symbol, name, allocation, count, latest, "\n".join(r.held_by))
     Console().print(table)
+
+
+@symbol_group_command.command("show")
+@click.argument("symbol", type=completion.SYMBOL, required=False)
+@click.option("--since", "since_text", default=None, metavar="YYYY-MM-DD",
+              help="Chart only the prices from this date on.")
+@click.option("--data-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
+              default=None, help="Data repo (default: the one `sim switch` shows)")
+@_graph_options("its stored prices as symbols.ipynb's chart", after="the tables")
+@output.output_options
+def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Path | None,
+                        as_graph: bool, graph_file: Path | None) -> None:
+    """Show what the data repo says about one symbol (#839).
+
+    Its name in securities.csv (and a no_fetch mark), every set of weights
+    in allocations.csv (latest first), the lots holding it in each
+    scenario, its stored prices (how many, from when to when, the latest
+    and how far it has moved since the last month-end and year-end; a
+    scenario with its own file says so), and its latest research report.
+    --graph charts the prices, as symbols.ipynb does; `sim prices show
+    SYMBOL` lists them.
+
+    When the prices start after the current scenario's start, it says so,
+    with the `sim prices fetch --since` that fills in the months before.
+    """
+    from rich.console import Console
+    from rich.table import Table
+
+    data = _resolve_data_dir(data_dir)
+    if symbol is None:
+        symbol = _ask_name("symbol", names.symbols(data))
+    try:
+        since = date.fromisoformat(since_text) if since_text else None
+    except ValueError:
+        raise click.ClickException(f"--since {since_text!r} is not a YYYY-MM-DD date") from None
+    try:
+        symbol = symbols.normalize_symbol(symbol)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    table = symbols.symbol_table(data)
+    known = table[table["symbol"] == symbol]
+    if known.empty:
+        raise click.ClickException(
+            f"{symbol} is not in securities.csv, allocations.csv, prices/ or any lot; "
+            f"`sim symbol add {symbol}` adds it")
+    row = next(iter(named_rows(known)))
+    prices_dir = data / "prices"
+    every = prices.price_summary(prices_dir, [symbol])  # every file's row, and this one's
+    summary = next(iter(named_rows(every[every["symbol"] == symbol])))
+    sets = symbols.allocation_sets(data, symbol)
+    report = research.latest_report(data, symbol)
+    history = prices.price_history(prices_dir, symbol)
+    gap = _price_gap(data, history)
+    if output.machine():
+        output.emit({
+            "symbol": pd.DataFrame([{
+                "symbol": symbol, "name": row.name, "no_fetch": row.no_fetch,
+                "prices": summary.prices, "first_date": summary.first_date,
+                "latest_date": summary.latest_date, "latest_price": summary.latest_price,
+                "month_change": summary.month_change, "year_change": summary.year_change,
+                "scenario_prices": ", ".join(row.scenario_prices),
+                "report": str(report) if report else None,
+            }]),
+            "allocations": pd.DataFrame(
+                [{"as_of": as_of, "asset_class": cls, "weight": weight}
+                 for as_of, classes in sets for cls, weight in classes],
+                columns=["as_of", "asset_class", "weight"]),
+            "held_by": pd.DataFrame({"lot": row.held_by}, columns=["lot"]),
+        }, title=f"{symbol}")
+        return
+    _hold_tables()
+    console = Console(soft_wrap=True)  # a command line or path is copied whole
+    console.print(f"[bold]{symbol}[/bold]" + (f": {row.name}" if row.name else ": [red]no name in securities.csv[/red]")
+                  + (" [dim](no_fetch)[/dim]" if row.no_fetch else ""))
+    if sets:
+        weights = Table(title="allocations", header_style="bold")
+        weights.add_column("As of", no_wrap=True)
+        weights.add_column("Weights")
+        for as_of, classes in sets:
+            weights.add_row(as_of or "(any date)", ", ".join(f"{cls} {weight}" for cls, weight in classes))
+        console.print(weights)
+    elif symbol not in registries.SYMBOL_ASSET_CLASS:
+        console.print(f"allocation: [red]none[/red]; `sim symbol edit {symbol}` or "
+                      f"`sim symbol research {symbol}` sets one")
+    console.print("held by: " + ("\n  ".join(["", *row.held_by]) if row.held_by else "no lot"))
+    if symbol in registries.SYMBOL_ASSET_CLASS:
+        console.print("prices: none needed")
+    elif not summary.prices:
+        console.print(f"prices: [red]none[/red]; `sim prices fetch {symbol}` gets them")
+    else:
+        def change(v):
+            return "" if v is None or pd.isna(v) else f"{v * 100:+.1f}%"
+        console.print(f"prices: {summary.prices}, {summary.first_date} to {summary.latest_date}; "
+                      f"latest {prices.format_price(summary.latest_price)}"
+                      + (f", {change(summary.month_change)} since month-end" if change(summary.month_change) else "")
+                      + (f", {change(summary.year_change)} since year-end" if change(summary.year_change) else ""))
+    if row.scenario_prices:
+        console.print(f"[dim]own price file in {', '.join(row.scenario_prices)}[/dim]")
+    if gap is not None:
+        scenario, start, fetch_since = gap
+        console.print(f"[yellow]the prices start after {scenario}'s start ({start});[/yellow] "
+                      f"`sim prices fetch {symbol} --since {fetch_since}` fills in the months before")
+    console.print(f"research: {report}" if report
+                  else f"research: none; `sim symbol research {symbol}` makes a report")
+    if as_graph or graph_file is not None:
+        shown = history if history is None or since is None else history[history["effective_date"] >= since]
+        if shown is None or shown.empty:
+            raise click.ClickException(
+                f"no prices for {symbol}" + (f" since {since}" if since and history is not None else ""))
+        _draw_price_history(shown, symbol, graph_file)
+
+
+def _price_gap(data: Path, history: pd.DataFrame | None) -> tuple[str, date, date] | None:
+    """When ``history`` starts after the current scenario's start: the
+    scenario, its start, and the ``--since`` a fetch would use for it (the
+    December before its year, as a fetch's default is); else None. No
+    current scenario, or no prices at all, is no gap."""
+    if history is None or history.empty:
+        return None
+    scenario = read_current_scenario(data)
+    if scenario is None:
+        return None
+    start_text = _scenario_start(data, scenario)
+    if not start_text:
+        return None
+    # A lot is valued at the price on or before the start, its month's first day.
+    start = parse_month(start_text).replace(day=1)
+    if history["effective_date"].iloc[0] <= start:
+        return None
+    return scenario, start, prices.default_since(start, start)
 
 
 @sim_group_command.group(name="scenario")

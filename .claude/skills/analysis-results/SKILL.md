@@ -117,6 +117,7 @@ latest run; add `</dev/null`. Charts marked † take `--graph` (in the pane) or
 | Income, spending, tax | `sim report income`, `sim report expenses [--by category\|account\|tag:ROLE]`, `sim report gains`, `sim report tax [--reconciliation]` |
 | Guard rails | `sim report guard-rails [--carried]` (each year's margin, cumulative, and a summary), `sim compare ... --section guard-rails`, `sim ensemble guard-rails R` |
 | Lifespans | `sim person show P` † |
+| A stock or fund | `sim symbol list`, `sim symbol show S` † (name, weights, holders, prices, latest research report), `sim prices show S` †, `sim prices check` |
 | Ensembles (ranges of outcomes) | `sim ensemble summary R` †, `sim ensemble compare R1 R2` †, `sim ensemble sensitivity R`, `sim ensemble draws R` |
 
 `sim networth`, `account history`, the reports and `report guard-rails` have
@@ -125,7 +126,7 @@ no chart yet (#327): for those pictures, open the notebook.
 **Read figures with `--json`.** The list, show and report commands above (and
 `sim explain`, `sim compare`, `sim items`, every `sim ensemble` report including
 `sensitivity`, `draws` and `factors`, `sim allocation`,
-`sim account holdings|holders`, `sim strategy log`, `sim prices show`,
+`sim account holdings|holders`, `sim strategy log`, `sim prices show`, `sim symbol show`,
 `sim scenario show`, `sim chain show`, `sim builder status`)
 take `--json` (or `--csv`): the rows behind the table, under the table's
 column names, unrounded (dollars to the cent, shares and rates as
@@ -148,6 +149,7 @@ which scenario in the lineage sets it.
 | --- | --- |
 | `net_worth.ipynb` | net worth, income, expenses, gains, economic income, guard rails, with charts |
 | `accounts.ipynb` | an account's balance history, setup, lots and holdings, allocation |
+| `symbols.ipynb` | symbols, a symbol's price history and research report, fetching its prices, the price check |
 | `scenario_compare.ipynb` | scenarios side by side, break-even |
 | `scenario_overview.ipynb` | a scenario's setup, without a run |
 | `events.ipynb` | every movement, filterable; each refill linked to its debit |

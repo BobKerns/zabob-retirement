@@ -1329,15 +1329,24 @@ To check it:
 
 - `sim symbol list` shows every symbol, its latest weights, its prices and
   the lots holding it, with a missing allocation or price marked.
+- `sim symbol show ABCDX` shows everything about one: its name, every set
+  of weights (latest first), the lots holding it, a summary of its prices
+  and its latest research report. `--graph` charts its prices. When they
+  start after the current scenario's start, it gives the
+  `sim prices fetch ABCDX --since ...` that fills in the months before.
 - `sim prices show` lists the stored prices of every symbol, with the
   latest price and how far it has moved since the last month-end and
-  year-end; `sim prices show ABCDX` lists one symbol's prices.
+  year-end; `sim prices show ABCDX` lists one symbol's prices, and
+  `--graph` charts them.
 - `sim prices check` compares each lot's stated balance with quantity times
   price.
 - `sim allocation --by security` shows how the symbol's lots split.
 
-`accounts.ipynb` shows the first three in its "Prices and symbols"
-section, with a chart of the picked symbol's prices.
+`symbols.ipynb` shows the symbols, one symbol's price history as a chart
+and a table, and the price check. Under the chart are the picked symbol's
+latest research report, and **Fetch prices**, which runs
+`sim prices fetch` for it with the same options: an earlier **Since**
+fills in older history.
 
 #### Dividends and interest
 
@@ -2372,7 +2381,8 @@ None of them need you to write any code.
 | Notebook | What it shows |
 | --- | --- |
 | `scenario_overview.ipynb` | The scenario's setup, without needing a run: its lineage (parent, mix-ins, load order), seed, size and reserve, and which run file the other notebooks open; people, accounts, chains, scheduled rules, calendar events, year-to-date rows, itemizations and tags, each row marked with the scenario it is defined in. Good for checking a scenario is set up the way you intended, before running it. |
-| `accounts.ipynb` | Balance history for any account over time, account setup details, the lots and holdings inside an account, which accounts hold a symbol, the portfolio by asset class, and the stored prices: lots whose balance disagrees with quantity × price, every symbol with its name, allocation and latest price, and one symbol's price history. |
+| `accounts.ipynb` | Balance history for any account over time, account setup details, the lots and holdings inside an account, which accounts hold a symbol, the portfolio by asset class, and its drift from a target allocation. |
+| `symbols.ipynb` | Every symbol with its name, allocation and latest price; one symbol's price history, its latest research report, and a fetch of its prices that can fill in older history; and the lots whose balance disagrees with quantity × price. None of it needs a run. |
 | `net_worth.ipynb` | Net worth over time, income by category, expenses by category, realized vs. unrealized gains, economic income down to the change in net worth, tax by year with its effective rate, and where the run stands against its guard rails. |
 | `scenario_compare.ipynb` | Puts two or more scenarios side by side: what differs between them, net worth over time for each, where they cross over (break-even), gross Social Security, and tax by year. |
 | `events.ipynb` | Every dollar movement in a run, filterable by reason (which rule fired, a refill/overflow, a catch-up fact), tax character, account, and date range, with a running balance for one account and each refill linked to the debit that triggered it — good for auditing "why did this happen." `sim items` shows the same table, with the same filters, at the command line. |

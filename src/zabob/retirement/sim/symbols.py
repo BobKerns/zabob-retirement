@@ -27,7 +27,7 @@ from zabob.retirement.sim.dates import month_end_iso
 from zabob.retirement.sim.loader import _validate_allocations, _validate_securities
 
 __all__ = [
-    "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "delete_symbol", "edit_symbol",
+    "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "allocation_sets", "delete_symbol", "edit_symbol",
     "fetch_text", "has_weights", "holders", "latest_set", "leftovers", "no_fetch_symbols",
     "normalize_symbol", "parse_weights", "plan_delete", "security_name", "symbol_table", "weights_text",
 ]
@@ -105,6 +105,16 @@ def latest_set(data_dir: Path, symbol: str) -> tuple[str, list[tuple[str, str]]]
     rows = [r for r in _read(data_dir / ALLOCATIONS)[1] if r.get("symbol") == symbol]
     found = _latest_weights(rows).get(symbol)
     return (found[0], found[1]) if found else None
+
+
+def allocation_sets(data_dir: Path, symbol: str) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Every set of ``symbol``'s weights in ``allocations.csv``, latest first,
+    each as ``(as_of, [(asset_class, weight)])`` (#839)."""
+    sets: dict[str, list[tuple[str, str]]] = {}
+    for row in _read(data_dir / ALLOCATIONS)[1]:
+        if row.get("symbol") == symbol:
+            sets.setdefault(row.get("as_of", ""), []).append((row.get("asset_class", ""), row.get("weight", "")))
+    return [(as_of, sets[as_of]) for as_of in sorted(sets, key=_month_key, reverse=True)]
 
 
 def has_weights(data_dir: Path, symbol: str, as_of: str) -> bool:

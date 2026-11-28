@@ -207,6 +207,26 @@ def bundle_dir(data_dir: Path, symbol: str, today: date | None = None) -> Path:
     return target
 
 
+def _bundle_order(bundle: Path) -> tuple[str, int]:
+    """A bundle folder's place in time: its date, then ``-2``, ``-3`` and so
+    on for later runs the same day (``bundle_dir``); a folder with another
+    name sorts by that name."""
+    day, n = bundle.name, "1"
+    if bundle.name.count("-") == 3:  # YYYY-MM-DD-N
+        day, n = bundle.name.rsplit("-", 1)
+    return day, int(n) if n.isdigit() else 1
+
+
+def latest_report(data_dir: Path, symbol: str) -> Path | None:
+    """The newest ``research/<SYMBOL>/<date>/report.html``, or None when
+    ``symbol`` has no bundle with a report page (#839)."""
+    folder = data_dir / RESEARCH_DIR / symbol
+    if not folder.is_dir():
+        return None
+    pages = [b / REPORT_PAGE for b in folder.iterdir() if (b / REPORT_PAGE).is_file()]
+    return max(pages, key=lambda page: _bundle_order(page.parent), default=None)
+
+
 def keep_bundle(source: Path, target: Path) -> list[Path]:
     """Copy ``source``'s tabs and exports (not its working files) to ``target``."""
     files = [p for p in sorted(source.iterdir()) if p.is_file() and p.suffix.lower() in KEPT_SUFFIXES]

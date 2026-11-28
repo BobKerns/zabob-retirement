@@ -325,6 +325,7 @@ nonflat
 noninteractive
 nonpositive
 nonqualified
+noopener
 NOPASSWD
 NOSYSTEM
 noto
@@ -469,6 +470,7 @@ SPAXX
 SPLG
 sqls
 SQQQ
+srcdoc
 SRRC
 SRRCᵢ
 startangle

@@ -1,30 +1,36 @@
-"""Price notebook widgets (#436): the price check, the symbol table, and one
-symbol's price history, from the readers ``sim prices check``, ``sim symbol
-list`` and ``sim prices show SYMBOL`` use. All three read the scenario and the
-data repo's shared ``prices/`` files, so they need no run.
+"""symbols.ipynb's widgets (#436, #839): the price check, the symbol table,
+and one symbol's price history with its latest research report and a price
+fetch, from the readers ``sim prices check``, ``sim symbol list``, ``sim
+prices show SYMBOL`` and ``sim symbol show SYMBOL`` use, and the fetch ``sim
+prices fetch`` runs. They read the scenario and the data repo's shared
+``prices/`` and ``research/`` files, so they need no run.
 """
 
 from __future__ import annotations
 
+import html
+import os
+import webbrowser
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import pandas as pd
-from IPython.display import display
+from IPython.display import HTML, display
 from ipywidgets import widgets
-from matplotlib.figure import Figure
-from matplotlib.ticker import FuncFormatter
 
 from zabob.retirement.frames import named_rows
-from zabob.retirement.sim import prices, registries, symbols
+from zabob.retirement.sim import prices, registries, research, symbols
 from zabob.retirement.sim.connection import ScenarioConnection
+from zabob.retirement.sim.price_charts import price_history_figure
 from zabob.retirement.sim.notebook_ui.styled import StyledMarkdown, show_figure
 
 __all__ = [
-    "price_check_view", "price_check_widget",
-    "price_history_figure", "price_history_widget",
-    "symbol_table_view", "symbol_table_widget",
+    "fetch_widget", "price_check_view", "price_check_widget",
+    "price_history_figure", "price_history_widget", "report_frame", "research_widget",
+    "served_url", "symbol_table_view", "symbol_table_widget",
 ]
 
 
@@ -139,32 +145,147 @@ def symbol_table_widget(source: ScenarioConnection, **_) -> widgets.VBox:
     return widgets.VBox([out])
 
 
-def price_history_figure(history: pd.DataFrame, symbol: str) -> Figure:
-    """``symbol``'s stored prices (``prices.price_history``) as a step line:
-    a price holds until the next one."""
-    fig = Figure(figsize=(9, 3.5), layout="constrained")
-    ax = fig.subplots()
-    when = pd.to_datetime(history["effective_date"])
-    ax.step(when, history["price"].astype(float), where="post", marker=".")
-    ax.set_title(f"{symbol} stored prices")
-    ax.set_ylabel("price")
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v:,.2f}"))
-    ax.grid(True, alpha=0.3)
-    return fig
+def served_url(path: Path, cwd: Path | None = None) -> str | None:
+    """The URL path at which the Jupyter server this kernel runs under
+    serves ``path`` (its ``files/`` route), or None when there is no such
+    server, or ``path`` is outside its root. The server is the one whose root
+    holds the kernel's working folder, the notebook's own; its URL is given
+    without scheme and host, so it holds wherever the browser reaches it
+    (a hub behind a proxy)."""
+    from zabob.retirement.jupyter import server
+
+    cwd = cwd or Path.cwd()
+    try:
+        running = server.running()
+    except Exception:  # noqa: BLE001 - no jupyter_server, an unreadable runtime folder: no link
+        return None
+    for found in running:
+        root = found.root_dir
+        if not any(_is_under(c, root) for c in _forms(cwd)):
+            continue
+        for form in _forms(path):
+            if _is_under(form, root):
+                relative = form.relative_to(root).as_posix()
+                return f"{urlsplit(found.url).path.rstrip('/')}/files/{quote(relative)}"
+    return None
+
+
+def _forms(path: Path) -> list[Path]:
+    """``path`` as written (through any symlink, as a server's root may
+    reach it) and resolved."""
+    return list(dict.fromkeys([Path(os.path.abspath(path)), path.resolve()]))
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def research_widget(report: Path | None, symbol: str) -> widgets.VBox:
+    """The latest research report for ``symbol``: a link that opens it in a
+    new tab where the Jupyter server serves it, else (on this computer,
+    not a hub) a button that opens it in the browser; and **Show here**,
+    which shows it in the notebook, wherever it runs."""
+    if report is None:
+        return widgets.VBox([widgets.HTML(
+            f"Research: none. <code>sim symbol research {html.escape(symbol)}</code> makes a report.")])
+    label = f"{report.parent.name} report"
+    url = served_url(report)
+    items: list[widgets.Widget] = []
+    if url is not None:
+        items.append(widgets.HTML(
+            f'Research: <a href="{html.escape(url)}" target="_blank" rel="noopener">'
+            f"open the {html.escape(label)} in a new tab</a>"))
+    else:
+        items.append(widgets.HTML(f"Research: <code>{html.escape(str(report))}</code>"))
+        if not os.environ.get("ZABOB_HUB_LOGIN"):  # under the hub, the browser is elsewhere
+            opener = widgets.Button(description="Open in browser", tooltip=f"Open the {label}")
+            opener.on_click(lambda _b: webbrowser.open(report.as_uri()))
+            items.append(opener)
+    inline = widgets.ToggleButton(description="Show here", value=False)
+    shown = widgets.Output()
+
+    def _toggle(change: dict[str, Any]) -> None:
+        with shown:
+            shown.clear_output()
+            if change["new"]:
+                display(HTML(report_frame(report)))
+
+    inline.observe(_toggle, names="value")
+    items.append(inline)
+    return widgets.VBox([widgets.HBox(items), shown])
+
+
+def report_frame(report: Path) -> str:
+    """``report`` in a sandboxed frame: its tabs are CSS, so it needs no
+    scripts, and its links open in a new tab."""
+    page = report.read_text(encoding="utf-8")
+    page = '<base target="_blank">' + page
+    # In a div: IPython warns of a bare iframe, wanting its IFrame, which takes a URL.
+    return ('<div><iframe sandbox="allow-popups allow-popups-to-escape-sandbox" '
+            'style="width: 100%; height: 600px; border: 1px solid #ccc;" '
+            f'srcdoc="{html.escape(page, quote=True)}"></iframe></div>')
+
+
+def fetch_widget(source: ScenarioConnection, symbol: Callable[[], str],
+                 fetched: Callable[[], None]) -> widgets.VBox:
+    """``sim prices fetch SYMBOL`` for the picked symbol, with its options:
+    **Since** (by default, as there, the December before the earliest
+    scenario start's year), **Provider**, **Refresh** (overwrite stored
+    prices) and **Dry run**. An earlier Since fills in older history;
+    nothing already stored changes without Refresh. ``fetched`` runs after
+    a fetch that wrote anything."""
+    data = source.data_dir
+    scenarios_dir = data / "scenarios"
+    earliest = prices.prices_in_use(scenarios_dir).earliest_start if scenarios_dir.is_dir() else None
+    today = datetime.now(UTC).date()
+    since = widgets.DatePicker(description="Since:", value=prices.default_since(earliest, today))
+    provider = widgets.Dropdown(options=sorted(prices.PRICE_PROVIDERS), value="yahoo",
+                                description="Provider:", layout=widgets.Layout(width="max-content"))
+    refresh = widgets.Checkbox(description="Refresh (overwrite stored prices)", value=False, indent=False)
+    dry_run = widgets.Checkbox(description="Dry run", value=False, indent=False)
+    go = widgets.Button(description="Fetch", button_style="primary")
+    out = widgets.Output()
+
+    def _fetch(_button: Any = None) -> None:
+        picked = symbol()
+        with out:
+            out.clear_output()
+            if since.value is None:
+                display(StyledMarkdown("_pick a Since date_"))
+                return
+            results = prices.fetch_prices(
+                data / "prices", [picked], prices.PRICE_PROVIDERS[provider.value](),
+                since=since.value, today=today, refresh=refresh.value, dry_run=dry_run.value)
+            for r in results:
+                display(StyledMarkdown(prices.fetch_line(r)))
+            if dry_run.value:
+                display(StyledMarkdown("_dry run: no files written_"))
+                return
+            found = {r.symbol: r.name for r in results if r.name and r.error is None}
+            for named in prices.fill_names(data, found):
+                display(StyledMarkdown(f"{named}: named {found[named]!r} in securities.csv"))
+        if any(r.added or r.changed for r in results):
+            fetched()
+
+    go.on_click(_fetch)
+    return widgets.VBox([widgets.HBox([since, provider]), widgets.HBox([refresh, dry_run, go]), out])
 
 
 def price_history_widget(source: ScenarioConnection, symbol: str | None = None, **_) -> widgets.VBox:
     """One symbol's stored prices: a chart, then the table (newest first) with
-    each price's change from the one before. Offers the symbols with a
-    ``prices/`` file; a "From" date limits both."""
+    each price's change from the one before; its latest research report; and
+    a fetch of its prices, which can fill in older history (#839). Offers
+    every symbol the data repo names that has prices to fetch (not CASH or
+    CD); a "From" date limits the chart and table."""
     prices_dir = source.data_dir / "prices"
-    choices = sorted(prices.price_files(prices_dir))
+    table = symbols.symbol_table(source.data_dir)
+    choices = sorted(s for s in table["symbol"] if s not in registries.SYMBOL_ASSET_CLASS and ":" not in s)
     if not choices:
         out = widgets.Output()
         with out:
-            display(StyledMarkdown("_no prices in prices/; `analysis sim prices fetch` gets them_"))
+            display(StyledMarkdown("_no symbols in securities.csv, allocations.csv, prices/ or any lot; "
+                                   "`sim symbol add` adds one_"))
         return widgets.VBox([out])
-    table = symbols.symbol_table(source.data_dir)
     names = {s: n for s, n in zip(table["symbol"], table["name"], strict=True) if n}
     picker = widgets.Dropdown(
         options=[(f"{s} - {names[s]}" if s in names else s, s) for s in choices],
@@ -173,24 +294,30 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
     )
     since = widgets.DatePicker(description="From:", value=None)
     out = widgets.Output()
+    research_box = widgets.VBox()
 
     def _redraw(*_):
         start: date | None = since.value
         history = prices.price_history(prices_dir, picker.value, start)
+        research_box.children = [research_widget(research.latest_report(source.data_dir, picker.value),
+                                                 picker.value)]
         with out:
             if history is None or history.empty:
                 display(StyledMarkdown(f"_no prices for {picker.value}"
-                                       + (f" since {start}_" if start else "_")), clear=True)
+                                       + (f" since {start}_" if start else "; Fetch below gets them_")),
+                        clear=True)
                 return
             display(StyledMarkdown(f"**{picker.value}**: {len(history)} price(s), "
                                    f"{history['effective_date'].iloc[0]} to "
                                    f"{history['effective_date'].iloc[-1]}"), clear=True)
             show_figure(price_history_figure(history, picker.value))
-            table = history.iloc[::-1].set_index("effective_date")
-            display(table.style.format({"price": prices.format_price, "change": _percent}, na_rep=""))
+            shown = history.iloc[::-1].set_index("effective_date")
+            display(shown.style.format({"price": prices.format_price, "change": _percent}, na_rep=""))
 
     picker.observe(_redraw, names="value")
     since.observe(_redraw, names="value")
+    fetch = widgets.Accordion(children=[fetch_widget(source, lambda: picker.value, _redraw)])
+    fetch.set_title(0, "Fetch prices (sim prices fetch)")
+    fetch.selected_index = None
     _redraw()
-    return widgets.VBox([widgets.HBox([picker, since]), out])
-
+    return widgets.VBox([widgets.HBox([picker, since]), out, research_box, fetch])
