@@ -22,7 +22,9 @@ RUN_NOTEBOOK = json.dumps({
 
 
 def _git(root: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False, env=env)
+    # An identity of its own: CI's runner has none, and a commit fails without one.
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", str(root), *args],
+                          capture_output=True, text=True, check=False, env=env)
 
 
 def _program_sim(repo_root: Path) -> Path:
