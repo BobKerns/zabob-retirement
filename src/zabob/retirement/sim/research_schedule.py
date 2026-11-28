@@ -150,6 +150,18 @@ def queue(data_dir: Path, symbol: str, *, now: datetime | None = None) -> float:
     return found[0]
 
 
+def researching_now(data_dir: Path) -> dict[str, Any] | None:
+    """The research under way (#860): ``{"symbol", "at", "pid"}`` while a
+    run holds the lock (``{}`` before it has picked a symbol), else None."""
+    try:
+        top = price_schedule._top(data_dir)
+    except price_schedule.PriceScheduleError:
+        return None
+    if not price_schedule.lock_held(top, LOCK_FILE):
+        return None
+    return dict(read_state(data_dir).get("running") or {})
+
+
 def _dequeue(top: Path, symbol: str) -> None:
     def drop(state: dict[str, Any]) -> None:
         state["queued"] = [q for q in state.get("queued") or [] if q.get("symbol") != symbol]
@@ -768,7 +780,7 @@ def describe(state: dict[str, Any], data_dir: Path, now: datetime, *,
         return datetime.fromtimestamp(stamp, UTC).astimezone().strftime("%Y-%m-%d %H:%M")
 
     def dollars(value: float | None) -> str:
-        return f"${value:.2f}" if value is not None else "cost not reported"
+        return research_mod.cost_text(value) if value is not None else "cost not reported"
 
     lines = []
     if underway:
@@ -800,9 +812,8 @@ def describe(state: dict[str, Any], data_dir: Path, now: datetime, *,
         lines.append("research next: nothing due")
     recent = [c for c in state.get("costs") or [] if now.timestamp() - c[0] < COST_DAYS * 86400]
     if recent:
-        lines.append(f"research cost, last {COST_DAYS} days: ${sum(c[1] for c in recent):.2f} over "
-                     f"{len(recent)} run(s) (what the API would charge; on a claude.ai plan it "
-                     "counts against the plan's limits instead)")
+        lines.append(f"research cost, last {COST_DAYS} days: {research_mod.cost_text(sum(c[1] for c in recent))} "
+                     f"over {len(recent)} run(s) ({research_mod.COST_NOTE})")
     if state.get("pending"):
         lines.append(f"research waiting to merge into {price_schedule.DATA_BRANCH}: "
                      f"{state.get('waiting') or 'soon'}")

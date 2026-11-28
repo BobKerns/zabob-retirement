@@ -381,6 +381,14 @@ def test_queue_research_wakes_the_builder(
     assert result.exit_code == 0, result.output
     assert "queued NEWX for research; asked the background builder to look again" in result.output
     assert research_schedule.queued(research_schedule.read_state(data)) == ["NEWX"]
+    # #860: one being researched now isn't queued again; its run's report is the one to wait for.
+    top = price_schedule._top(data)
+    research_schedule._update_state(top, running={"symbol": "GM", "at": NOW.timestamp(), "pid": 1})
+    with price_schedule.locked_file(top, research_schedule.LOCK_FILE) as mine:
+        assert mine
+        made, said = builder.queue_research(data, "GM")
+    assert made == NOW.timestamp() and "GM is being researched now (since " in said
+    assert research_schedule.queued(research_schedule.read_state(data)) == ["NEWX"]
 
 
 def test_a_foreground_run_marks_a_new_symbol_no_auto(
@@ -400,9 +408,9 @@ def test_status_shows_the_last_run_its_cost_and_the_next(
     data, _ = fund_repo
     research_schedule.research(data, _worktree(data), now=NOW, runner=_runner(research_bundles))
     lines = research_schedule.describe(research_schedule.read_state(data), data, NOW)
-    assert lines[0].startswith("research: last ABCDX on ") and "wrote new weights; $1.25" in lines[0]
+    assert lines[0].startswith("research: last ABCDX on ") and "wrote new weights; $1.25 at API rates" in lines[0]
     assert lines[2] == "research next: nothing due"
-    assert any(line.startswith("research cost, last 30 days: $1.25 over 1 run(s)") for line in lines)
+    assert any(line.startswith("research cost, last 30 days: $1.25 at API rates over 1 run(s)") for line in lines)
 
 
 

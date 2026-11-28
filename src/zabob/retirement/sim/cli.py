@@ -17487,7 +17487,8 @@ def _run_research(data: Path, subject: str, key: str, kind: str | None, plugin_d
             )
         except research.ResearchError as exc:
             raise click.ClickException(str(exc)) from None
-        cost = f", ${outcome.cost_usd:.2f}" if outcome.cost_usd is not None else ""
+        cost = (f", {research.cost_text(outcome.cost_usd)} ({research.COST_NOTE})"
+                if outcome.cost_usd is not None else "")
         click.echo(f"Finished in {outcome.seconds / 60:.1f} minutes{cost}.")
         has_files = any(p.is_file() and p.suffix.lower() in research.KEPT_SUFFIXES for p in work.iterdir())
         if not has_files:
@@ -23566,7 +23567,7 @@ def builder_research(symbol: str | None, if_due: bool, queue_it: bool, data_dir:
             _made, said = builder.queue_research(resolved, queued_symbol)
         except (research_schedule.ResearchScheduleError, price_schedule.PriceScheduleError) as exc:
             raise click.ClickException(str(exc)) from None
-        click.echo(f"queued {queued_symbol} for research; {said}")
+        click.echo(said)
         return
     resolved = _builder_data_dir(data_dir)
     paths = builder.BuilderPaths.for_data(resolved)

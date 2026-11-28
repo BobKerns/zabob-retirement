@@ -338,7 +338,7 @@ def test_queue_research_queues_it_clears_the_report_and_shows_the_new_one(
 
     def queue(data_dir: Path, symbol: str) -> tuple[float, str]:
         asked.append(symbol)
-        return time.time(), "asked the background builder to look again"
+        return time.time(), f"queued {symbol} for research; asked the background builder to look again"
 
     monkeypatch.setattr(builder, "queue_research", queue)
     monkeypatch.setattr(prices_widgets, "POLL_SECONDS", 0.01)

@@ -626,8 +626,9 @@ def notify(data_dir: Path, *, start: bool = True) -> str:
 def queue_research(data_dir: Path, symbol: str) -> tuple[float, str]:
     """#852: leave ``symbol`` for the background builder to research next,
     and wake it (starting it if need be). Returns when it was queued and a
-    line saying what happened; raises ``ResearchScheduleError`` saying why
-    this workspace's builder can't research it."""
+    sentence saying what happened; raises ``ResearchScheduleError`` saying
+    why this workspace's builder can't research it. One being researched
+    now isn't queued again (#860): its run's report is the one to wait for."""
     from zabob.retirement.sim import research_schedule
 
     if switched_off():
@@ -650,8 +651,12 @@ def queue_research(data_dir: Path, symbol: str) -> tuple[float, str]:
         symbol = symbols.require_ticker(symbol)
     except ValueError as exc:
         raise research_schedule.ResearchScheduleError(str(exc)) from None
+    running = research_schedule.researching_now(data_dir) or {}
+    if running.get("symbol") == symbol and running.get("at"):
+        since = datetime.fromtimestamp(float(running["at"]), UTC).astimezone().strftime("%H:%M")
+        return float(running["at"]), f"{symbol} is being researched now (since {since}), so not queued again"
     made = research_schedule.queue(data_dir, symbol)
-    return made, notify(data_dir)
+    return made, f"queued {symbol} for research; {notify(data_dir)}"
 
 
 # -- holds -------------------------------------------------------------------------

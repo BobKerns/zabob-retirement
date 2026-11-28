@@ -174,7 +174,9 @@ or by name, and takes it from there
 the plugin afresh from `research.yaml` into a temporary folder (or uses
 `--plugin-dir`), runs the skill in a temporary folder, and stops it
 after `--timeout` minutes (20 by default), along with anything it started.
-It prints a line per step, and the cost when Claude Code reports one.
+It prints a line per step, and the cost when Claude Code reports one: what
+the API would charge, which a claude.ai plan pays from its usage quota
+instead (see below).
 It commits the bundle it keeps, and any weights it writes, in the data repo
 (`--no-commit` doesn't).
 
