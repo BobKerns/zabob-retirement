@@ -189,7 +189,10 @@ fund's weights only when they moved more than 0.5 points from its latest
 set. One run a day bounds the cost; `sim builder status` shows the last
 run's and the last 30 days' total, and `sim builder install --no-research`
 turns it off. A symbol marked `no_fetch` or `no_auto` in `securities.csv`
-is skipped.
+is skipped, and so is one marked `no_research` (`sim symbol edit SYMBOL
+--no-research`), whose prices are still fetched: a way to spend the
+research budget on the funds whose weights move
+([#866](https://github.com/BobKerns/zabob-retirement/issues/866)).
 
 Queue Research in `symbols.ipynb`, or `sim builder research SYMBOL --queue`,
 asks the builder to research one symbol next, at any hour

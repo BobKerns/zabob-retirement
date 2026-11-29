@@ -211,6 +211,38 @@ def test_add_clears_no_auto_and_no_auto_sets_it(test_data_dir: Path, load_test_c
     assert "marked no_auto" in _sim(test_data_dir, "edit", "NEWX", "--name", "Renamed").output
 
 
+def test_no_research_is_set_and_cleared_by_add_and_edit(test_data_dir: Path, load_test_copy) -> None:
+    # #866: off the monthly research, still on the daily fetch.
+    result = _sim(test_data_dir, "add", "NEWX", "--no-fetch", "--no-research")
+    assert result.exit_code == 0, result.output
+    assert "NEWX: marked no_research" in result.output
+    assert prices.no_research_symbols(test_data_dir) == {"NEWX"}
+    assert prices.no_auto_symbols(test_data_dir) == set()
+    load_test_copy()  # what it wrote loads
+    again = _sim(test_data_dir, "add", "NEWX", "--no-fetch")  # left out: the mark stays
+    assert again.exit_code == 0, again.output
+    assert "no_research" not in again.output
+    assert prices.no_research_symbols(test_data_dir) == {"NEWX"}
+    edited = _sim(test_data_dir, "edit", "NEWX", "--may-research")
+    assert edited.exit_code == 0, edited.output
+    assert "fetched and researched" in edited.output
+    assert prices.no_research_symbols(test_data_dir) == set()
+    marked = _sim(test_data_dir, "edit", "NEWX", "--no-research")
+    assert "marked no_research: fetched, researched only when named" in marked.output
+    cleared = _sim(test_data_dir, "add", "NEWX", "--no-fetch", "--may-research")
+    assert "NEWX: no_research cleared" in cleared.output
+    assert symbols.symbol_table(test_data_dir).set_index("symbol").loc["NEWX", "no_research"] == False  # noqa: E712
+
+
+def test_guided_edit_asks_for_no_research(test_data_dir: Path) -> None:
+    (test_data_dir / "securities.csv").write_text("symbol,name\nNEWX,New fund\n", encoding="utf-8")
+    # name (kept), no_fetch? no, no_research? yes, weights (kept)
+    result = _sim(test_data_dir, "edit", "NEWX", input="\nn\ny\n\n")
+    assert result.exit_code == 0, result.output
+    assert "mark it no_research" in result.output
+    assert prices.no_research_symbols(test_data_dir) == {"NEWX"}
+
+
 def test_putting_a_symbol_on_a_lot_clears_no_auto_but_a_held_one_keeps_it(
     test_data_dir: Path, add_account_value,
 ) -> None:
@@ -373,7 +405,7 @@ def test_edit_refuses_weights_that_would_not_load(test_data_dir: Path, args: lis
 def test_guided_edit_takes_new_weights_for_the_latest_set(test_data_dir: Path) -> None:
     (test_data_dir / "allocations.csv").write_text(
         "symbol,as_of,asset_class,weight\nTGT,2030-01,stock_us,60%\nTGT,2030-01,bond,40%\n", encoding="utf-8")
-    answers = "\nn\nstock_us=50%\nstock_us=50% bond=50%\n\n"
+    answers = "\nn\nn\nstock_us=50%\nstock_us=50% bond=50%\n\n"
     result = _sim(test_data_dir, "edit", "TGT", input=answers)
     assert result.exit_code == 0, result.output
     assert "weights stock_us 60%, bond 40% (as of 2030-01)" in result.output
@@ -485,7 +517,7 @@ def test_edit_writes_neither_file_when_the_weights_would_not_load(test_data_dir:
 
 
 def test_guided_edit_asks_again_for_a_month_that_does_not_parse(test_data_dir: Path) -> None:
-    answers = "\nn\nbond=100%\n2040\n2040-01\n"
+    answers = "\nn\nn\nbond=100%\n2040\n2040-01\n"
     result = _sim(test_data_dir, "edit", "TGT", input=answers)
     assert result.exit_code == 0, result.output
     assert "'2040' is not a YYYY-MM month" in result.output

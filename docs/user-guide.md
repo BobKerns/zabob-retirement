@@ -1532,6 +1532,19 @@ Named on the command line (`sim prices fetch XYZFD`, `sim symbol research
 XYZFD`) it still runs, with a warning. A price fetch or research that
 finds a symbol's name fills in a missing one in `securities.csv`.
 
+A research run costs about 150k tokens, so a symbol whose weights you
+don't need refreshed every month (a fund that tracks one index, a plan
+fund you can't trade elsewhere) can be kept off the research schedule
+while its prices are still fetched daily:
+
+```sh
+sim symbol edit XYZFD --no-research
+```
+
+`sim symbol research XYZFD` still researches it, with no warning, and
+`--may-research` puts it back on the schedule
+([#866](https://github.com/BobKerns/zabob-retirement/issues/866)).
+
 #### Looking at a symbol you don't hold
 
 To look at a fund before buying it, fetch or research it by name, at the
