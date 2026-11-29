@@ -49,6 +49,15 @@ REPORT_PAGE = "report.html"
 # about whether it's a fund or a company (#372).
 SKILLS = {"fund": "fund-tear-sheet", "company": "public-tear-sheet"}
 DEFAULT_TIMEOUT_MINUTES = 20
+# Claude Code reports a run's cost at API prices whatever its login (#860):
+# a claude.ai plan pays for it from the plan's quota, not with a charge.
+COST_NOTE = ("charged only with an API key; on a claude.ai plan it uses the plan's "
+             "usage quota instead, at no extra charge")
+
+
+def cost_text(usd: float) -> str:
+    """A run's cost as Claude Code reports it: what the API would charge."""
+    return f"${usd:.2f} at API rates"
 # The tools the skill needs. The run reads untrusted web pages, so a page
 # carrying a prompt injection must not reach a shell or files outside the
 # run: see claude_command for how each is scoped.

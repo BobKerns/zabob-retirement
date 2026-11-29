@@ -235,9 +235,12 @@ def test_on_windows_a_stopping_daemon_waits_for_its_fetch_roll_and_research(
     daemon.fetcher = fetch  # a stand-in fetch
     logged: list[str] = []
     monkeypatch.setattr(daemon, "log", logged.append)
+    said: list[str | None] = []  # #860: status names what the stop waits for
+    monkeypatch.setattr(daemon, "write_status", lambda: said.append(daemon.awaiting))
     daemon.await_children()
     assert fetch.returncode == 0 and logged == ["waiting for the price fetch to finish before stopping",
                                                 "the price fetch finished (exit 0)"]
+    assert said == ["price fetch"] and daemon.awaiting is None
 
 
 def test_the_data_hook_is_written_with_lf_and_reads_analysis_without_its_cr(

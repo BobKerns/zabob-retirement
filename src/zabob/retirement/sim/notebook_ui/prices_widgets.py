@@ -508,7 +508,7 @@ def price_history_widget(source: ScenarioConnection, symbol: str | None = None, 
             research_box.children = []
         warn = (f" {prices.no_fetch_warning(queued_symbol)}"
                 if queued_symbol in prices.no_fetch_symbols(data) else "")
-        queue_status.value = html.escape(f"Queued {queued_symbol} for research ({said}).{warn}")
+        queue_status.value = html.escape(f"{said[:1].upper()}{said[1:]}.{warn}")
 
         def ready(report: Path) -> None:
             if current() == queued_symbol:

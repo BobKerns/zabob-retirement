@@ -626,8 +626,9 @@ def notify(data_dir: Path, *, start: bool = True) -> str:
 def queue_research(data_dir: Path, symbol: str) -> tuple[float, str]:
     """#852: leave ``symbol`` for the background builder to research next,
     and wake it (starting it if need be). Returns when it was queued and a
-    line saying what happened; raises ``ResearchScheduleError`` saying why
-    this workspace's builder can't research it."""
+    sentence saying what happened; raises ``ResearchScheduleError`` saying
+    why this workspace's builder can't research it. One being researched
+    now isn't queued again (#860): its run's report is the one to wait for."""
     from zabob.retirement.sim import research_schedule
 
     if switched_off():
@@ -650,8 +651,12 @@ def queue_research(data_dir: Path, symbol: str) -> tuple[float, str]:
         symbol = symbols.require_ticker(symbol)
     except ValueError as exc:
         raise research_schedule.ResearchScheduleError(str(exc)) from None
+    running = research_schedule.researching_now(data_dir) or {}
+    if running.get("symbol") == symbol and running.get("at"):
+        since = datetime.fromtimestamp(float(running["at"]), UTC).astimezone().strftime("%H:%M")
+        return float(running["at"]), f"{symbol} is being researched now (since {since}), so not queued again"
     made = research_schedule.queue(data_dir, symbol)
-    return made, notify(data_dir)
+    return made, f"queued {symbol} for research; {notify(data_dir)}"
 
 
 # -- holds -------------------------------------------------------------------------
@@ -754,6 +759,7 @@ class _Daemon:
         self.reason: str | None = None
         self.started_trees: tuple[str, ...] | None = None
         self.stopping = False
+        self.awaiting: str | None = None  # the child a stop waits for (#860)
         self.restart = False
         # A scheduled price fetch in progress (#560), its log copier, when
         # prices were last looked at, and when a fetch last ended: none
@@ -823,6 +829,7 @@ class _Daemon:
             "pid": os.getpid(), "state": self.state, "reason": self.reason,
             "current": current, "queue": self.queue, "waiting": self.waiting,
             "failed": self.failed, "cancelled": self.cancelled, "held": self.held,
+            "awaiting": self.awaiting,
             "updated": time.time(),
         })
 
@@ -980,7 +987,10 @@ class _Daemon:
                                       ("research", self.researcher, self.research_reader)):
             if process is not None and process.poll() is None:
                 self.log(f"waiting for the {what} to finish before stopping")
+                self.awaiting = what
+                self.write_status()
                 code = process.wait()
+                self.awaiting = None
                 if reader is not None:
                     reader.join(timeout=5)  # its last lines land before ours
                 release_tree(process)

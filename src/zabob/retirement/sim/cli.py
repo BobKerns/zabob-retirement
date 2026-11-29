@@ -17487,7 +17487,8 @@ def _run_research(data: Path, subject: str, key: str, kind: str | None, plugin_d
             )
         except research.ResearchError as exc:
             raise click.ClickException(str(exc)) from None
-        cost = f", ${outcome.cost_usd:.2f}" if outcome.cost_usd is not None else ""
+        cost = (f", {research.cost_text(outcome.cost_usd)} ({research.COST_NOTE})"
+                if outcome.cost_usd is not None else "")
         click.echo(f"Finished in {outcome.seconds / 60:.1f} minutes{cost}.")
         has_files = any(p.is_file() and p.suffix.lower() in research.KEPT_SUFFIXES for p in work.iterdir())
         if not has_files:
@@ -23566,7 +23567,7 @@ def builder_research(symbol: str | None, if_due: bool, queue_it: bool, data_dir:
             _made, said = builder.queue_research(resolved, queued_symbol)
         except (research_schedule.ResearchScheduleError, price_schedule.PriceScheduleError) as exc:
             raise click.ClickException(str(exc)) from None
-        click.echo(f"queued {queued_symbol} for research; {said}")
+        click.echo(said)
         return
     resolved = _builder_data_dir(data_dir)
     paths = builder.BuilderPaths.for_data(resolved)
@@ -23703,6 +23704,8 @@ def builder_status(data_dir: Path | None) -> None:
         output.note(f"behind: {behind.describe()} (git pull, on {behind.branch}, to build with it)")
     status = builder.read_status(paths)
     alive = builder.daemon_alive(paths)
+    # "idle" is about scenario builds; a fetch, roll or research may run meanwhile (#860).
+    underway = list(_builder_underway(resolved))
     if alive:
         if current := status.get("current"):
             jobs.add(job=current.get("job") or current["scenario"], state="building",
@@ -23720,9 +23723,19 @@ def builder_status(data_dir: Path | None) -> None:
             disabled=reason if trees is None else None,
             behind=behind.describe() if behind else None, running=alive,
             state=status.get("state", "running") if alive else "not running",
-            pid=status.get("pid") if alive else None, **schedules, log=str(paths.log_dir))
+            pid=status.get("pid") if alive else None,
+            awaiting=status.get("awaiting") if alive else None, underway=underway,
+            **schedules, log=str(paths.log_dir))
         return
-    state = f"{status.get('state', 'running')}, pid {status.get('pid')}" if alive else "not running"
+    doing = status.get("state", "running")
+    if underway and doing in ("idle", "running"):
+        doing = " and ".join(underway)
+    elif underway and doing == "building":
+        doing = " and ".join([doing, *underway])
+    state = f"{doing}, pid {status.get('pid')}" if alive else "not running"
+    if alive and status.get("awaiting"):
+        # On Windows a stop waits for a running fetch, roll or research (#860).
+        state += f", waiting for the {status['awaiting']} to finish"
     click.echo(f"builder: {state}")
     if alive:
         for job in jobs.rows:
@@ -23757,6 +23770,21 @@ def _refuse_elsewhere(data_dir: Path, config: dict[str, Any], what: str, *, quie
     raise click.ClickException(said)
 
 
+def _builder_underway(data: Path) -> dict[str, str]:
+    """What runs now (#860), the builder's child or one started by hand,
+    each found by the lock it holds while it does: what it is doing, and
+    its lock file."""
+    from zabob.retirement.sim import price_schedule, research_schedule, roll_schedule
+
+    try:
+        top = price_schedule._top(data)
+    except price_schedule.PriceScheduleError:
+        return {}
+    locks = {"fetching prices": price_schedule.LOCK_FILE, "rolling": roll_schedule.LOCK_FILE,
+             "researching": research_schedule.LOCK_FILE}
+    return {what: lock for what, lock in locks.items() if price_schedule.lock_held(top, lock)}
+
+
 def _builder_schedules(config: dict[str, Any], data: Path) -> dict[str, list[str]]:
     """``builder status``'s lines on fetching prices, rolling and research,
     by schedule."""
@@ -23777,21 +23805,29 @@ def _builder_schedules(config: dict[str, Any], data: Path) -> dict[str, list[str
                            *waiting("a fetch", price_schedule)],
                 "roll": [f"roll: by {other}'s builder", *waiting("a roll", roll_schedule)],
                 "research": [f"research: by {other}'s builder", *waiting("research", research_schedule)]}
+    running = _builder_underway(data)
+
+    def underway(lock: str) -> bool:
+        return lock in running.values()
+
     if price_schedule.enabled(config):
-        prices = list(price_schedule.describe(price_schedule.read_state(data), datetime.now(UTC)))
+        prices = [*(["prices: fetching now"] if underway(price_schedule.LOCK_FILE) else []),
+                  *price_schedule.describe(price_schedule.read_state(data), datetime.now(UTC))]
     elif price_schedule.switched_off():
         prices = [f"prices: not fetched ({price_schedule.SWITCH_ENV}=off)"]
     else:
         prices = ["prices: not fetched (sim builder install --prices to start)"]
     if roll_schedule.enabled(config):
-        roll = list(roll_schedule.describe(roll_schedule.read_state(data), config, data))
+        roll = [*(["roll: rolling now"] if underway(roll_schedule.LOCK_FILE) else []),
+                *roll_schedule.describe(roll_schedule.read_state(data), config, data)]
     elif roll_schedule.switched_off():
         roll = [f"roll: off ({roll_schedule.SWITCH_ENV}=off)"]
     else:
         roll = ["roll: off (sim builder install --roll to start)"]
     if research_schedule.enabled(config):
-        research = list(research_schedule.describe(research_schedule.read_state(data), data,
-                                                   datetime.now(UTC), claude=config.get("claude")))
+        research = list(research_schedule.describe(
+            research_schedule.read_state(data), data, datetime.now(UTC), claude=config.get("claude"),
+            underway=underway(research_schedule.LOCK_FILE)))
     elif research_schedule.switched_off():
         research = [f"research: off ({research_schedule.SWITCH_ENV}=off)"]
     else:
