@@ -2789,7 +2789,7 @@ def _validate_roth_clock(row: Mapping[str, str], where: str, issues: list[str]) 
         issues.append(f"{where}: {registries.ROTH_CLOCK_COLUMN} {e}")
 
 
-# securities.csv's no_fetch column (#640): blank is 0.
+# securities.csv's no_fetch (#640) and no_auto (#852) columns: blank is 0.
 NO_FETCH_VALUES = ("", "0", "1")
 
 
@@ -2810,10 +2810,11 @@ def _validate_securities(rows: list[dict[str, str]], issues: list[str]) -> None:
             issues.append(f"{where} ({symbol}): duplicate symbol")
         seen.add(symbol)
         # A blank name leaves the symbol unnamed (#640): a row may be there
-        # only to mark it no_fetch.
-        if (row.get("no_fetch") or "").strip() not in NO_FETCH_VALUES:
-            issues.append(f"{where} ({symbol}): no_fetch must be 0 or 1 (or blank), "
-                          f"not {row.get('no_fetch')!r}")
+        # only to mark it no_fetch or no_auto (#852).
+        for mark in ("no_fetch", "no_auto"):
+            if (row.get(mark) or "").strip() not in NO_FETCH_VALUES:
+                issues.append(f"{where} ({symbol}): {mark} must be 0 or 1 (or blank), "
+                              f"not {row.get(mark)!r}")
 
 
 def _validate_allocations(rows: list[dict[str, str]], issues: list[str]) -> None:

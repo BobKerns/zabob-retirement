@@ -17,7 +17,7 @@ import pytest
 from click.testing import CliRunner
 
 from zabob.retirement.cli import main
-from zabob.retirement.sim import builder, prices, research, research_schedule, symbols
+from zabob.retirement.sim import builder, price_schedule, prices, research, research_schedule, symbols
 from zabob.retirement.sim.research_schedule import RunReport
 
 NY = research_schedule.MARKET
@@ -287,15 +287,157 @@ def test_a_symbol_named_by_hand_leaves_the_days_run_due(
     assert research_schedule.due(data, {"research": True}, NOW)  # BBB is still due today
 
 
+def test_a_queued_symbol_goes_next_at_any_hour_and_is_marked_no_auto(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
+) -> None:
+    # #852: queued from symbols.ipynb, a symbol the data repo doesn't know.
+    data, repo = fund_repo
+    early = datetime(2026, 11, 17, 3, 0, tzinfo=NY)  # before the day's 06:07
+    assert not research_schedule.due(data, {"research": True}, early)
+    made = research_schedule.queue(data, "NEWX", now=early)
+    assert research_schedule.queue(data, "NEWX") == made  # already queued: keeps its place
+    assert research_schedule.queued(research_schedule.read_state(data)) == ["NEWX"]
+    assert research_schedule.due(data, {"research": True}, early)
+    assert "research queued: NEWX (next, ahead of the schedule)" in \
+        research_schedule.describe(research_schedule.read_state(data), data, early)
+    outcome = research_schedule.research(data, _worktree(data), now=early, runner=_runner(research_bundles))
+    assert outcome.symbol == "NEWX" and outcome.committed
+    assert any("NEWX: new to the data repo, so marked no_auto" in line for line in outcome.lines)
+    state = research_schedule.read_state(data)
+    assert research_schedule.queued(state) == [] and "day" not in state  # not the day's research
+    assert "NEWX,,1" in repo.git.show(f"{research_schedule.RESEARCH_BRANCH}:sim/securities.csv")
+    research_schedule.merge_pending(data, _worktree(data))
+    assert prices.no_auto_symbols(data) == {"NEWX"}
+    assert research.latest_report(data, "NEWX") is not None
+    # Marked, it isn't taken up monthly; ABCDX still is.
+    assert "NEWX" not in research_schedule.candidates(data)
+    assert "ABCDX" in research_schedule.candidates(data)
+
+
+def test_a_failed_queued_symbol_is_dropped_from_the_queue(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
+) -> None:
+    data, _ = fund_repo
+    research_schedule.queue(data, "NEWX", now=NOW)
+    research_schedule.research(data, _worktree(data), now=NOW, runner=_runner(research_bundles, ok=False))
+    state = research_schedule.read_state(data)
+    assert research_schedule.queued(state) == [] and "NEWX" in state["failing"]
+    assert prices.no_auto_symbols(data) == set()  # nothing kept, nothing marked
+
+
+def test_a_queued_symbol_that_fails_before_its_run_is_recorded(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data, _ = fund_repo
+    research_schedule.queue(data, "NEWX", now=NOW)
+
+    def broken(*_a):
+        raise OSError("index.lock exists")
+
+    monkeypatch.setattr(research_schedule, "_prepare", broken)
+    with pytest.raises(OSError):
+        research_schedule.research(data, _worktree(data), now=NOW, runner=_runner(research_bundles))
+    state = research_schedule.read_state(data)
+    assert research_schedule.queued(state) == []
+    assert state["failing"]["NEWX"]["error"] == "OSError: index.lock exists"
+
+
+def test_a_mark_main_no_longer_needs_is_dropped_before_the_merge(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
+    commit_files: Callable[..., str],
+) -> None:
+    # #852: NEWX got prices on main (a fetch by hand, a lot) while its research waited.
+    data, repo = fund_repo
+    research_schedule.queue(data, "NEWX", now=NOW)
+    research_schedule.research(data, _worktree(data), now=NOW, runner=_runner(research_bundles))
+    commit_files(repo, {"sim/prices/security_price__NEWX.csv": "effective_date,price\n2026-10-30,10.00\n"},
+                 "NEWX prices")
+    lines = research_schedule.merge_pending(data, _worktree(data))
+    assert "no_auto mark dropped for NEWX: main names them now" in lines
+    assert "merged new research into main" in lines
+    assert prices.no_auto_symbols(data) == set()
+    assert research.latest_report(data, "NEWX") is not None
+
+
+def test_queue_research_wakes_the_builder(
+    fund_repo: tuple[Path, git.Repo], monkeypatch: pytest.MonkeyPatch, researching: None,
+) -> None:
+    data, _ = fund_repo
+    with pytest.raises(research_schedule.ResearchScheduleError, match="background builds are off"):
+        builder.queue_research(data, "NEWX")  # conftest switches them off
+    monkeypatch.delenv(builder.BUILDER_SWITCH_ENV, raising=False)
+    monkeypatch.setattr(builder, "notify", lambda _data: "asked the background builder to look again")
+    monkeypatch.setattr(builder, "read_config", lambda _paths: None)
+    with pytest.raises(research_schedule.ResearchScheduleError, match="aren't installed here"):
+        builder.queue_research(data, "NEWX")
+    monkeypatch.setattr(builder, "read_config", lambda _paths: {"research": False})
+    with pytest.raises(research_schedule.ResearchScheduleError, match="--no-research"):
+        builder.queue_research(data, "NEWX")
+    monkeypatch.setattr(builder, "read_config", lambda _paths: {"research": True})
+    with pytest.raises(research_schedule.ResearchScheduleError, match="isn't a ticker"):
+        builder.queue_research(data, "CD")
+    result = CliRunner().invoke(main, ["sim", "builder", "research", "newx", "--queue", "--data-dir", str(data)])
+    assert result.exit_code == 0, result.output
+    assert "queued NEWX for research; asked the background builder to look again" in result.output
+    assert research_schedule.queued(research_schedule.read_state(data)) == ["NEWX"]
+    # #860: one being researched now isn't queued again; its run's report is the one to wait for.
+    top = price_schedule._top(data)
+    research_schedule._update_state(top, running={"symbol": "GM", "at": NOW.timestamp(), "pid": 1})
+    with price_schedule.locked_file(top, research_schedule.LOCK_FILE) as mine:
+        assert mine
+        made, said = builder.queue_research(data, "GM")
+    assert made == NOW.timestamp() and "GM is being researched now (since " in said
+    assert research_schedule.queued(research_schedule.read_state(data)) == ["NEWX"]
+
+
+def test_a_foreground_run_marks_a_new_symbol_no_auto(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path,
+) -> None:
+    data, repo = fund_repo
+    result = _research(data, "NEWX", "--from-bundle", str(research_bundles / "abcdx"), "--yes", "--no-open")
+    assert result.exit_code == 0, result.output
+    assert "NEWX: new to the data repo, so marked no_auto" in result.output
+    assert prices.no_auto_symbols(data) == {"NEWX"}
+    assert "sim/securities.csv" in _files(repo, "HEAD")  # committed with the bundle
+
+
 def test_status_shows_the_last_run_its_cost_and_the_next(
     fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
 ) -> None:
     data, _ = fund_repo
     research_schedule.research(data, _worktree(data), now=NOW, runner=_runner(research_bundles))
     lines = research_schedule.describe(research_schedule.read_state(data), data, NOW)
-    assert lines[0].startswith("research: last ABCDX on ") and "wrote new weights; $1.25" in lines[0]
+    assert lines[0].startswith("research: last ABCDX on ") and "wrote new weights; $1.25 at API rates" in lines[0]
     assert lines[2] == "research next: nothing due"
-    assert any(line.startswith("research cost, last 30 days: $1.25 over 1 run(s)") for line in lines)
+    assert any(line.startswith("research cost, last 30 days: $1.25 at API rates over 1 run(s)") for line in lines)
+
+
+
+def test_status_says_which_symbol_a_running_research_is_on(
+    fund_repo: tuple[Path, git.Repo], research_bundles: Path, researching: None,
+) -> None:
+    # #860: while a run holds the lock, status names its symbol, and a queued one waits behind it.
+    data, _ = fund_repo
+    top = price_schedule._top(data)
+    research_schedule.queue(data, "NEWX", now=NOW)
+    seen: list[list[str]] = []
+    inner = _runner(research_bundles)
+
+    def runner(symbol: str, work: Path, where: Path, progress: Callable[[str], None]) -> RunReport:
+        research_schedule.queue(data, "LATER", now=NOW)
+        assert price_schedule.lock_held(top, research_schedule.LOCK_FILE)
+        seen.append(research_schedule.describe(research_schedule.read_state(data), data, NOW, underway=True))
+        return inner(symbol, work, where, progress)
+
+    assert not price_schedule.lock_held(top, research_schedule.LOCK_FILE)
+    research_schedule.research(data, _worktree(data), now=NOW, runner=runner)
+    assert seen[0][0].startswith("research: researching NEWX since ")
+    assert "research queued: LATER (after the run under way, ahead of the schedule)" in seen[0]
+    assert not price_schedule.lock_held(top, research_schedule.LOCK_FILE)
+    assert not research_schedule.read_state(data).get("running")
+    assert not research_schedule.describe(research_schedule.read_state(data), data, NOW)[0] \
+        .startswith("research: researching")
 
 
 @pytest.mark.checkout

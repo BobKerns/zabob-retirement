@@ -64,6 +64,8 @@ from zabob.retirement.sim import (
     scheduled_guide, sensitivity, series_files, setup_listings, shortfalls, strategy_code, strategy_files,
     strategy_guide, symbols, states, tax_code, tax_files, tax_guide, units, working_set, ytd_guide,
 )
+# `symbols` is also the name of many commands' SYMBOLS argument.
+from zabob.retirement.sim import symbols as symbols_mod
 from zabob.retirement.sim.accounts import AccountRow, load_accounts_view, render_accounts_table
 from zabob.retirement.sim.connection import (
     EXPENSE_CATEGORIES, open_run, open_scenario, year_end_values, Connection, RunConnection,
@@ -6806,6 +6808,7 @@ def _scenario_edit(
     scenario from one; ``repair`` lets the edit fix a scenario that doesn't
     load yet."""
     scenario = _resolve_scenario(data_dir, scenario, remember=remember).name
+    held = symbols.lot_holders(data_dir)
     try:
         with staged_edit(data_dir, scenario, template_parent=template_parent,
                          repair=repair) as edit:
@@ -6831,6 +6834,15 @@ def _scenario_edit(
         raise click.ClickException("; ".join(exc.issues)) from None
     for warning in edit.warnings:
         click.echo(f"WARN: {warning}", err=True)  # ADR-004 §6's format
+    # #852: a symbol put on a lot is one to keep, so it joins the schedules.
+    try:
+        cleared = symbols.clear_no_auto_for_new_lots(data_dir, held)
+    except ValueError as exc:  # securities.csv that wouldn't load: the edit stands
+        click.echo(f"warning: no_auto not cleared in securities.csv: {exc}", err=True)
+        cleared = []
+    for symbol in cleared:
+        click.echo(f"{symbol}: no_auto cleared in securities.csv, since a lot now holds it: the "
+                   "background builder fetches and researches it from now on")
 
 
 def _echo_rejected(exc: EditRejected) -> None:
@@ -15622,6 +15634,12 @@ def prices_fetch_command(
     in yourself doesn't fail every fetch. See the user guide, Part 4.11 "Add a
     stock or fund", for other ways to get its prices. `sim prices show` shows
     what was stored.
+
+    With no SYMBOLS, one marked no_fetch or no_auto in securities.csv is
+    left out. A SYMBOL the data repo doesn't know yet gets a securities.csv
+    row marked no_auto, with the provider's name for it, so the background
+    builder doesn't fetch it every day; `sim symbol add SYMBOL` puts it on
+    the schedule (#852).
     """
     data = _resolve_data_dir(data_dir)
     scenarios_dir = data / "scenarios"
@@ -15632,12 +15650,14 @@ def prices_fetch_command(
     chosen = _upper(symbols) or prices.fetchable(data, {*held, *prices.known_symbols(data)})
     if not chosen:
         click.echo("no symbol in securities.csv, allocations.csv, prices/ or on a lot; nothing to fetch"
-                   if not marked else "every symbol is marked no_fetch in securities.csv; nothing to fetch")
+                   if not (marked | prices.no_auto_symbols(data))
+                   else "every symbol is marked no_fetch or no_auto in securities.csv; nothing to fetch "
+                        "(name the ones to fetch)")
         return
     _warn_no_fetch(chosen, marked)
     optional = set() if symbols else set(chosen) - set(held)
-    failed = _fetch_prices(data, chosen, since_text, provider_name,
-                           refresh=refresh, dry_run=dry_run, optional=optional)
+    failed = _fetch_prices(data, chosen, since_text, provider_name, refresh=refresh, dry_run=dry_run,
+                           optional=optional, new=symbols_mod.unknown(data, chosen) if symbols else set())
     if dry_run:
         click.echo("dry run: no files written")
     if failed:
@@ -15660,10 +15680,12 @@ def _upper(symbols: tuple[str, ...]) -> list[str]:
 def _fetch_prices(
     data: Path, symbols: list[str], since_text: str | None, provider_name: str,
     *, refresh: bool = False, dry_run: bool = False, optional: Set[str] = frozenset(),
+    new: Set[str] = frozenset(),
 ) -> int:
     """Fetch ``symbols``' prices into ``data``'s prices/, echoing a line per
     symbol; returns how many failed. A symbol in ``optional`` that fails is
-    reported but not counted."""
+    reported but not counted; one in ``new``, unknown to the data repo, is
+    marked no_auto once fetched (#852)."""
     use = prices.prices_in_use(data / "scenarios")
     today = datetime.now(UTC).date()
     try:
@@ -15685,8 +15707,12 @@ def _fetch_prices(
         click.echo(prices.fetch_line(r), err=r.error is not None)
     if not dry_run:
         found = {r.symbol: r.name for r in results if r.name and r.error is None}
-        for symbol in prices.fill_names(data, found):
+        fetched = {r.symbol for r in results if r.error is None and (r.added or r.changed)} & new
+        named, marked = symbols_mod.name_and_mark(data, found, fetched)
+        for symbol in named:
             click.echo(f"{symbol}: named {found[symbol]!r} in securities.csv")
+        for line in symbols_mod.marked_lines(fetched, marked):
+            click.echo(line, err=line.startswith("warning"))
     return failed
 
 
@@ -16971,6 +16997,10 @@ def symbol_group_command() -> None:
 @click.option("--never-fetch", is_flag=True, default=False,
               help="Mark it no_fetch in securities.csv: nothing fetches its prices or researches "
                    "it unless it is named (implies --no-fetch).")
+@click.option("--no-auto", "no_auto", is_flag=True, default=False,
+              help="Mark it no_auto in securities.csv: the background builder doesn't fetch its "
+                   "prices or research it, though a fetch or research that names it does. "
+                   "Without it, adding a symbol already marked clears the mark.")
 @click.option("--provider", "provider_name", default="yahoo", show_default=True,
               type=click.Choice(sorted(prices.PRICE_PROVIDERS)), help="Where prices come from.")
 @click.option("--since", "since_text", default=None, metavar="YYYY-MM-DD",
@@ -16979,7 +17009,8 @@ def symbol_group_command() -> None:
               default=None, help="Data repo (default: the one `sim switch` shows)")
 def symbol_add_command(
     symbol: str | None, name: str | None, weight_specs: tuple[str, ...], as_of: str | None,
-    fetch: bool, never_fetch: bool, provider_name: str, since_text: str | None, data_dir: Path | None,
+    fetch: bool, never_fetch: bool, no_auto: bool, provider_name: str, since_text: str | None,
+    data_dir: Path | None,
 ) -> None:
     """Add a stock or fund: its name, its asset-class weights and its prices.
 
@@ -16990,6 +17021,11 @@ def symbol_add_command(
 
     An AI assistant can look up a fund's asset-class weights from its published
     breakdown; see the user guide, Part 4.11 "Add a stock or fund".
+
+    Adding is how a symbol joins the background builder's daily price fetch
+    and monthly research (#852). A fetch or research that names a symbol the
+    data repo didn't know marks it no_auto, keeping it off them; adding it
+    clears the mark (as putting it on a lot does), and --no-auto sets it.
     """
     data = _resolve_data_dir(data_dir)
     guided = symbol is None
@@ -16999,15 +17035,22 @@ def symbol_add_command(
     try:
         weights = symbols.parse_weights(list(weight_specs))
         added = symbols.add_symbol(data, symbol, name=name, weights=weights, as_of=as_of,
-                                   no_fetch=never_fetch)
+                                   no_fetch=never_fetch, no_auto=no_auto)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from None
     symbol = added.symbol
     fetch = fetch and not never_fetch
-    if added.named:
+    if added.replaced_name:
+        click.echo(f"{symbol}: named {name!r} in securities.csv, in place of {added.replaced_name!r}")
+    elif added.named:
         click.echo(f"{symbol}: named {name!r} in securities.csv")
     if never_fetch:
         click.echo(f"{symbol}: marked no_fetch in securities.csv")
+    if added.auto == "set":
+        click.echo(f"{symbol}: marked no_auto in securities.csv: the background builder leaves it alone")
+    elif added.auto == "cleared":
+        click.echo(f"{symbol}: no_auto cleared in securities.csv: the background builder fetches and "
+                   "researches it from now on")
     if added.weighted:
         click.echo(f"{symbol}: {', '.join(f'{c} {w}' for c, w in weights.items())} in allocations.csv")
     else:
@@ -17026,6 +17069,8 @@ def symbol_add_command(
             words += ["--weight", spec]
         if as_of:
             words += ["--as-of", as_of]
+        if no_auto:
+            words.append("--no-auto")
         if never_fetch:
             words.append("--never-fetch")
         elif not fetch:
@@ -17132,7 +17177,9 @@ def symbol_edit_command(
         marked = symbol in prices.no_fetch_symbols(data)
         latest = symbols.latest_set(data, symbol)
         shown = symbols.weights_text(*latest) if latest else "(none)"
-        click.echo(f"{symbol}: name {current or '(none)'}; {symbols.fetch_text(marked)}; weights {shown}")
+        by_hand = symbol in prices.no_auto_symbols(data)
+        click.echo(f"{symbol}: name {current or '(none)'}; {symbols.fetch_text(marked, by_hand)}; "
+                   f"weights {shown}")
         name = click.prompt("name (blank: none)", default=current or "",
                             show_default=bool(current)).strip()
         no_fetch = click.confirm("mark it no_fetch (no price fetch or research unless named)?",
@@ -17152,7 +17199,7 @@ def symbol_edit_command(
     if edited.named:
         mark = symbol in prices.no_fetch_symbols(data)
         click.echo(f"{symbol}: name {symbols.security_name(data, symbol) or '(none)'}; "
-                   f"{symbols.fetch_text(mark)} (securities.csv)")
+                   f"{symbols.fetch_text(mark, symbol in prices.no_auto_symbols(data))} (securities.csv)")
     if edited.as_of is not None:
         dated = f"as of {edited.as_of}" if edited.as_of else "for every date"
         click.echo(f"{symbol}: {', '.join(f'{c} {w}' for c, w in weights.items())} {dated} "
@@ -17278,7 +17325,9 @@ def symbol_research_command(
 
     It commits the bundle, and the weights and name it wrote, and nothing
     else (#640): the background builder's schedule reads when a symbol was
-    last researched from those commits. Edits you had already made to
+    last researched from those commits. A SYMBOL the data repo didn't know
+    is marked no_auto in securities.csv, so the schedule leaves it alone
+    until `sim symbol add SYMBOL` (#852). Edits you had already made to
     allocations.csv or securities.csv stay uncommitted. With --yes, weights
     within 0.5 points of the symbol's latest set aren't written, as the
     schedule's aren't.
@@ -17309,6 +17358,8 @@ def symbol_research_command(
 
     # Before anything is written: these stay out of the commit (#640).
     dirty = research_schedule.dirty_weight_files(data) if commit else set()
+    # One the data repo didn't know is marked no_auto (#852): researched on request, not monthly.
+    new = ticker is not None and bool(symbols.unknown(data, {ticker}))
     if as_of:
         try:
             as_of = month_end_iso(as_of)[:7]
@@ -17327,6 +17378,10 @@ def symbol_research_command(
     else:
         bundle = _run_research(data, subject, key, kind, plugin_dir, timeout_minutes)
     click.echo(f"Bundle: {bundle}")
+    if new:
+        assert ticker is not None
+        for line in symbols.marked_lines({ticker}, symbols.name_and_mark(data, {}, {ticker})[1]):
+            click.echo(line, err=line.startswith("warning"))
     try:
         _research_bundle_written(data, bundle, label=label, key=key, ticker=ticker, as_of=as_of,
                                  name=name, replace=replace, yes=yes, open_page=open_page)
@@ -17379,6 +17434,10 @@ def _research_bundle_written(
         ticker = _ask_research_ticker(label, bundle, yes)
         if ticker is None:
             return
+        # #852: a ticker the data repo didn't know, given for research on a name.
+        if symbols.unknown(data, {ticker}):
+            for line in symbols.marked_lines({ticker}, symbols.name_and_mark(data, {}, {ticker})[1]):
+                click.echo(line, err=line.startswith("warning"))
     allocation.symbol = ticker
     if as_of:
         allocation.as_of = as_of
@@ -17428,7 +17487,8 @@ def _run_research(data: Path, subject: str, key: str, kind: str | None, plugin_d
             )
         except research.ResearchError as exc:
             raise click.ClickException(str(exc)) from None
-        cost = f", ${outcome.cost_usd:.2f}" if outcome.cost_usd is not None else ""
+        cost = (f", {research.cost_text(outcome.cost_usd)} ({research.COST_NOTE})"
+                if outcome.cost_usd is not None else "")
         click.echo(f"Finished in {outcome.seconds / 60:.1f} minutes{cost}.")
         has_files = any(p.is_file() and p.suffix.lower() in research.KEPT_SUFFIXES for p in work.iterdir())
         if not has_files:
@@ -17533,7 +17593,8 @@ def symbol_list_command(data_dir: Path | None) -> None:
     scenario's own prices/ or its account_lots.csv names it. A missing
     allocation or price is shown in red, since `sim allocation` or a lot's
     opening balance needs it; CASH and CD need no prices. A symbol marked
-    no_fetch (`sim symbol edit --never-fetch`) says so under its name.
+    no_fetch (`sim symbol edit --never-fetch`) or no_auto (looked up by
+    name, not yet added with `sim symbol add`; #852) says so under its name.
     """
     from rich.console import Console
     from rich.table import Table
@@ -17551,7 +17612,8 @@ def symbol_list_command(data_dir: Path | None) -> None:
                             ("Prices", "right"), ("Latest price", "right"), ("Held by", "left")):
         table.add_column(column, justify=justify)
     for r in named_rows(frame):
-        name = r.name + ("\n[dim]no_fetch[/dim]" if r.no_fetch else "")
+        name = r.name + ("\n[dim]no_fetch[/dim]" if r.no_fetch else "") \
+            + ("\n[dim]no_auto[/dim]" if r.no_auto else "")
         allocation = r.allocation or "[red]none[/red]"
         if r.allocation_sets > 1:
             allocation += f" [dim]+{r.allocation_sets - 1} earlier[/dim]"
@@ -17581,7 +17643,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
                         as_graph: bool, graph_file: Path | None, zero: bool) -> None:
     """Show what the data repo says about one symbol (#839).
 
-    Its name in securities.csv (and a no_fetch mark), every set of weights
+    Its name in securities.csv (and a no_fetch or no_auto mark), every set of weights
     in allocations.csv (latest first), the lots holding it in each
     scenario, its stored prices (how many, from when to when, the latest
     and how far it has moved since the last month-end and year-end; a
@@ -17634,7 +17696,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
     if output.machine():
         output.emit({
             "symbol": pd.DataFrame([{
-                "symbol": symbol, "name": row.name, "no_fetch": row.no_fetch,
+                "symbol": symbol, "name": row.name, "no_fetch": row.no_fetch, "no_auto": row.no_auto,
                 "prices": summary.prices, "first_date": summary.first_date,
                 "latest_date": summary.latest_date, "latest_price": summary.latest_price,
                 "month_change": summary.month_change, "year_change": summary.year_change,
@@ -17651,7 +17713,9 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
     _hold_tables()
     console = Console(soft_wrap=True)  # a command line or path is copied whole
     console.print(f"[bold]{symbol}[/bold]" + (f": {row.name}" if row.name else ": [red]no name in securities.csv[/red]")
-                  + (" [dim](no_fetch)[/dim]" if row.no_fetch else ""))
+                  + (" [dim](no_fetch)[/dim]" if row.no_fetch else "")
+                  + (f" [dim](no_auto: `sim symbol add {symbol}` puts it on the schedule)[/dim]"
+                     if row.no_auto else ""))
     if sets:
         weights = Table(title="allocations", header_style="bold")
         weights.add_column("As of", no_wrap=True)
@@ -23465,8 +23529,11 @@ def builder_roll(if_due: bool, data_dir: Path | None) -> None:
 @click.argument("symbol", required=False, type=completion.SYMBOL)
 @click.option("--if-due", is_flag=True, default=False,
               help="Only when the day's research is due (what the builder runs).")
+@click.option("--queue", "queue_it", is_flag=True, default=False,
+              help="Leave SYMBOL for the background builder to research next, and return at once, "
+                   "as symbols.ipynb's Queue Research does.")
 @_BUILDER_DATA_DIR
-def builder_research(symbol: str | None, if_due: bool, data_dir: Path | None) -> None:
+def builder_research(symbol: str | None, if_due: bool, queue_it: bool, data_dir: Path | None) -> None:
     """Research a symbol now, as the morning's schedule does (#640): SYMBOL,
     else the due one whose research (or failed try) is oldest. The builder
     merges what it commits into the data repo's main, between builds, once
@@ -23478,9 +23545,30 @@ def builder_research(symbol: str | None, if_due: bool, data_dir: Path | None) ->
     bundle is committed either way. A failed run keeps nothing and is
     reported in `sim builder status`. `sim symbol research` is the way to
     research one by hand with questions asked.
+
+    With --queue, the builder researches SYMBOL next, ahead of the day's
+    pick and at any hour (#852); `sim builder status` lists what is queued.
+    A SYMBOL the data repo didn't know is marked no_auto in securities.csv
+    once researched, so the schedule doesn't research it again monthly
+    unless `sim symbol add SYMBOL` adds it.
     """
     from zabob.retirement.sim import builder, price_schedule, research_schedule
 
+    if queue_it:
+        if symbol is None or if_due:
+            raise click.UsageError("--queue takes a SYMBOL, and not --if-due")
+        resolved = _builder_data_dir(data_dir)
+        try:
+            queued_symbol = symbols.require_ticker(symbol)
+        except ValueError as exc:
+            raise click.UsageError(str(exc)) from None
+        _warn_no_fetch([queued_symbol], prices.no_fetch_symbols(resolved))
+        try:
+            _made, said = builder.queue_research(resolved, queued_symbol)
+        except (research_schedule.ResearchScheduleError, price_schedule.PriceScheduleError) as exc:
+            raise click.ClickException(str(exc)) from None
+        click.echo(said)
+        return
     resolved = _builder_data_dir(data_dir)
     paths = builder.BuilderPaths.for_data(resolved)
     config = builder.read_config(paths)
@@ -23616,6 +23704,8 @@ def builder_status(data_dir: Path | None) -> None:
         output.note(f"behind: {behind.describe()} (git pull, on {behind.branch}, to build with it)")
     status = builder.read_status(paths)
     alive = builder.daemon_alive(paths)
+    # "idle" is about scenario builds; a fetch, roll or research may run meanwhile (#860).
+    underway = list(_builder_underway(resolved))
     if alive:
         if current := status.get("current"):
             jobs.add(job=current.get("job") or current["scenario"], state="building",
@@ -23633,9 +23723,19 @@ def builder_status(data_dir: Path | None) -> None:
             disabled=reason if trees is None else None,
             behind=behind.describe() if behind else None, running=alive,
             state=status.get("state", "running") if alive else "not running",
-            pid=status.get("pid") if alive else None, **schedules, log=str(paths.log_dir))
+            pid=status.get("pid") if alive else None,
+            awaiting=status.get("awaiting") if alive else None, underway=underway,
+            **schedules, log=str(paths.log_dir))
         return
-    state = f"{status.get('state', 'running')}, pid {status.get('pid')}" if alive else "not running"
+    doing = status.get("state", "running")
+    if underway and doing in ("idle", "running"):
+        doing = " and ".join(underway)
+    elif underway and doing == "building":
+        doing = " and ".join([doing, *underway])
+    state = f"{doing}, pid {status.get('pid')}" if alive else "not running"
+    if alive and status.get("awaiting"):
+        # On Windows a stop waits for a running fetch, roll or research (#860).
+        state += f", waiting for the {status['awaiting']} to finish"
     click.echo(f"builder: {state}")
     if alive:
         for job in jobs.rows:
@@ -23670,6 +23770,21 @@ def _refuse_elsewhere(data_dir: Path, config: dict[str, Any], what: str, *, quie
     raise click.ClickException(said)
 
 
+def _builder_underway(data: Path) -> dict[str, str]:
+    """What runs now (#860), the builder's child or one started by hand,
+    each found by the lock it holds while it does: what it is doing, and
+    its lock file."""
+    from zabob.retirement.sim import price_schedule, research_schedule, roll_schedule
+
+    try:
+        top = price_schedule._top(data)
+    except price_schedule.PriceScheduleError:
+        return {}
+    locks = {"fetching prices": price_schedule.LOCK_FILE, "rolling": roll_schedule.LOCK_FILE,
+             "researching": research_schedule.LOCK_FILE}
+    return {what: lock for what, lock in locks.items() if price_schedule.lock_held(top, lock)}
+
+
 def _builder_schedules(config: dict[str, Any], data: Path) -> dict[str, list[str]]:
     """``builder status``'s lines on fetching prices, rolling and research,
     by schedule."""
@@ -23690,21 +23805,29 @@ def _builder_schedules(config: dict[str, Any], data: Path) -> dict[str, list[str
                            *waiting("a fetch", price_schedule)],
                 "roll": [f"roll: by {other}'s builder", *waiting("a roll", roll_schedule)],
                 "research": [f"research: by {other}'s builder", *waiting("research", research_schedule)]}
+    running = _builder_underway(data)
+
+    def underway(lock: str) -> bool:
+        return lock in running.values()
+
     if price_schedule.enabled(config):
-        prices = list(price_schedule.describe(price_schedule.read_state(data), datetime.now(UTC)))
+        prices = [*(["prices: fetching now"] if underway(price_schedule.LOCK_FILE) else []),
+                  *price_schedule.describe(price_schedule.read_state(data), datetime.now(UTC))]
     elif price_schedule.switched_off():
         prices = [f"prices: not fetched ({price_schedule.SWITCH_ENV}=off)"]
     else:
         prices = ["prices: not fetched (sim builder install --prices to start)"]
     if roll_schedule.enabled(config):
-        roll = list(roll_schedule.describe(roll_schedule.read_state(data), config, data))
+        roll = [*(["roll: rolling now"] if underway(roll_schedule.LOCK_FILE) else []),
+                *roll_schedule.describe(roll_schedule.read_state(data), config, data)]
     elif roll_schedule.switched_off():
         roll = [f"roll: off ({roll_schedule.SWITCH_ENV}=off)"]
     else:
         roll = ["roll: off (sim builder install --roll to start)"]
     if research_schedule.enabled(config):
-        research = list(research_schedule.describe(research_schedule.read_state(data), data,
-                                                   datetime.now(UTC), claude=config.get("claude")))
+        research = list(research_schedule.describe(
+            research_schedule.read_state(data), data, datetime.now(UTC), claude=config.get("claude"),
+            underway=underway(research_schedule.LOCK_FILE)))
     elif research_schedule.switched_off():
         research = [f"research: off ({research_schedule.SWITCH_ENV}=off)"]
     else:

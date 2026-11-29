@@ -178,7 +178,9 @@ sim init               # or your own data repo, in ~/zabob-retirement
 ```
 `sim init` makes the data repo your default, so the commands find it from any
 folder and shell, Windows PowerShell included.
-Upgrade with `uv tool upgrade zabob-retirement`. See
+Upgrade with `uv tool upgrade zabob-retirement`, after `sim jupyter stop`
+and `sim builder stop` (on Windows, an upgrade with either running breaks the
+install). See
 [docs/SETUP.md](./docs/SETUP.md#install-the-program) for more.
 
 To work on the code too, without git knowledge, paste this into a terminal:

@@ -174,7 +174,9 @@ or by name, and takes it from there
 the plugin afresh from `research.yaml` into a temporary folder (or uses
 `--plugin-dir`), runs the skill in a temporary folder, and stops it
 after `--timeout` minutes (20 by default), along with anything it started.
-It prints a line per step, and the cost when Claude Code reports one.
+It prints a line per step, and the cost when Claude Code reports one: what
+the API would charge, which a claude.ai plan pays from its usage quota
+instead (see below).
 It commits the bundle it keeps, and any weights it writes, in the data repo
 (`--no-commit` doesn't).
 
@@ -186,7 +188,16 @@ and merged into `main` when that is checked out and clean. It writes a
 fund's weights only when they moved more than 0.5 points from its latest
 set. One run a day bounds the cost; `sim builder status` shows the last
 run's and the last 30 days' total, and `sim builder install --no-research`
-turns it off. A symbol marked `no_fetch` in `securities.csv` is skipped.
+turns it off. A symbol marked `no_fetch` or `no_auto` in `securities.csv`
+is skipped.
+
+Queue Research in `symbols.ipynb`, or `sim builder research SYMBOL --queue`,
+asks the builder to research one symbol next, at any hour
+([#852](https://github.com/BobKerns/zabob-retirement/issues/852)); the
+notebook shows the report once it is merged into `main`, while its kernel
+runs. A symbol the data repo didn't know, researched or fetched by name,
+is marked `no_auto` so the builder doesn't take it up monthly after; `sim
+symbol add SYMBOL`, or putting it on a lot, puts it on the schedule.
 
 The run reads web pages nobody vetted, so a page with instructions hidden
 in it must not be able to act on your computer. The run is confined:

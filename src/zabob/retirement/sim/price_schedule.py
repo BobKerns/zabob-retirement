@@ -239,6 +239,14 @@ def update_state_file(top: Path, name: str, lock_name: str, **changes: Any) -> d
     ``lock_name``: the daemon and a fetch (or roll) both write it, and
     neither may undo the other's keys. Each writer replaces the file from a
     temp file of its own, so a reader never sees half a file."""
+    return modify_state_file(top, name, lock_name, lambda state: state.update(changes))
+
+
+def modify_state_file(top: Path, name: str, lock_name: str,
+                      change: Callable[[dict[str, Any]], object]) -> dict[str, Any]:
+    """:func:`update_state_file` for a change that reads the state first
+    (#852: a symbol added to a list another process may add to too):
+    ``change`` alters the state in place, under the lock."""
     path = _common_dir(top) / name
     fd = os.open(path.with_name(lock_name), os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -247,7 +255,7 @@ def update_state_file(top: Path, name: str, lock_name: str, **changes: Any) -> d
             state = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             state = {}
-        state.update(changes)
+        change(state)
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=f"{name}.",
                                          suffix=".tmp", delete=False) as tmp:
             tmp.write(json.dumps(state, indent=2, sort_keys=True) + "\n")
@@ -276,6 +284,24 @@ def locked_file(top: Path, name: str) -> Generator[bool]:
         yield True
     finally:
         os.close(fd)
+
+
+def lock_held(top: Path, name: str) -> bool:
+    """Whether another process holds ``name``'s lock (#860): a fetch, roll
+    or research under way, which ``sim builder status`` says. Probed with a
+    shared lock, given back at once, so a run starting just then is refused
+    only for that instant."""
+    try:
+        fd = os.open(_common_dir(top) / name, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        flock.lock(fd, shared=True, block=False)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
 
 
 # -- fetching ----------------------------------------------------------------------------

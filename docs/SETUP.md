@@ -73,10 +73,15 @@ notebooks, in its `notebooks/`; `sim jupyter start` opens them. To give
 everyone in the household their own JupyterLab, see [Share with your
 household](guides/jupyterhub.md).
 
-To upgrade, run `uv tool upgrade zabob-retirement`, then `sim notebooks copy
---replace` to take the new notebooks (it replaces the copies in your data
-repo; without `--replace` it adds only new ones). Runs made with the old
-version become stale and are rebuilt.
+To upgrade, first stop what is running the program: `sim jupyter stop`
+and `sim builder stop`, then check that `sim builder status` says
+`stopped` (it may wait for a price fetch or research to finish). Then run
+`uv tool upgrade zabob-retirement`, and `sim notebooks copy --replace` to
+take the new notebooks (it replaces the copies in your data repo; without
+`--replace` it adds only new ones). Runs made with the old version become
+stale and are rebuilt. The builder starts again by itself with the next
+commit, opened run or hourly wake (at :07), so upgrade between wakes.
+On Windows, stopping first isn't optional; see [Windows](#windows).
 
 On Windows, this works in PowerShell or Windows Terminal as it stands; see
 [Windows](#windows) for what differs.
@@ -141,6 +146,15 @@ zabob-retirement`, then `sim init`. What differs from a Mac or Linux:
   chart as a PNG, prints its path and opens it in your image viewer. If a
   current Windows Terminal saves a PNG anyway, set
   `ZABOB_IMAGE_PROTOCOL=sixel` (and tell us, in an issue).
+- **Stop JupyterLab and the builder before upgrading**
+  ([#861](https://github.com/BobKerns/zabob-retirement/issues/861)).
+  Windows won't replace a program file while a process uses it, so an
+  upgrade with either running removes part of the old version, then stops
+  with an error. What's left can't run `sim jupyter stop` or
+  `sim builder stop`, nor be uninstalled or installed again. If that has
+  happened, end the processes by hand: in PowerShell,
+  `Get-Process python*, pythonw*, sim* | Stop-Process` (or Task Manager's
+  Details tab), then run `uv tool install --force zabob-retirement`.
 
 ### Windows: WSL
 
