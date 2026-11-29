@@ -17617,9 +17617,11 @@ def symbol_list_command(data_dir: Path | None) -> None:
     A symbol appears if any of securities.csv, allocations.csv, prices/, a
     scenario's own prices/ or its account_lots.csv names it. A missing
     allocation or price is shown in red, since `sim allocation` or a lot's
-    opening balance needs it; CASH and CD need no prices. A symbol marked
-    no_fetch (`sim symbol edit --never-fetch`) or no_auto (looked up by
-    name, not yet added with `sim symbol add`; #852) says so under its name.
+    opening balance needs it; CASH and CD need no prices. Schedule is what
+    the background builder does with it on its own (#862): prices +
+    research; prices only (no_research, `sim symbol edit --no-research`);
+    on request (no_auto: looked up by name, not yet added with `sim symbol
+    add`); never fetched (no_fetch, `sim symbol edit --never-fetch`).
     """
     from rich.console import Console
     from rich.table import Table
@@ -17634,11 +17636,12 @@ def symbol_list_command(data_dir: Path | None) -> None:
         return
     table = Table(title="symbols", header_style="bold")
     for column, justify in (("Symbol", "left"), ("Name", "left"), ("Allocation (latest)", "left"),
-                            ("Prices", "right"), ("Latest price", "right"), ("Held by", "left")):
-        table.add_column(column, justify=justify)
+                            ("Prices", "right"), ("Latest price", "right"), ("Schedule", "left"),
+                            ("Held by", "left")):
+        table.add_column(column, justify=justify, no_wrap=column == "Schedule")  # a word or two each
     for r in named_rows(frame):
-        name = r.name + ("\n[dim]no_fetch[/dim]" if r.no_fetch else "") \
-            + ("\n[dim]no_auto[/dim]" if r.no_auto else "")
+        # The default dim, so a symbol off a schedule stands out.
+        schedule = f"[dim]{r.schedule}[/dim]" if r.schedule == symbols.SCHEDULE_DEFAULT else r.schedule or "-"
         allocation = r.allocation or "[red]none[/red]"
         if r.allocation_sets > 1:
             allocation += f" [dim]+{r.allocation_sets - 1} earlier[/dim]"
@@ -17651,7 +17654,7 @@ def symbol_list_command(data_dir: Path | None) -> None:
         if r.scenario_prices:
             count += f"\n[dim]own file in {', '.join(r.scenario_prices)}[/dim]"
         latest = f"{r.latest_price} ({r.latest_date})" if r.latest_date else ""
-        table.add_row(r.symbol, name, allocation, count, latest, "\n".join(r.held_by))
+        table.add_row(r.symbol, r.name, allocation, count, latest, schedule, "\n".join(r.held_by))
     Console().print(table)
 
 
@@ -17668,7 +17671,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
                         as_graph: bool, graph_file: Path | None, zero: bool) -> None:
     """Show what the data repo says about one symbol (#839).
 
-    Its name in securities.csv (and a no_fetch or no_auto mark), every set of weights
+    Its name in securities.csv and its schedule (as `sim symbol list` shows it), every set of weights
     in allocations.csv (latest first), the lots holding it in each
     scenario, its stored prices (how many, from when to when, the latest
     and how far it has moved since the last month-end and year-end; a
@@ -17722,6 +17725,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
         output.emit({
             "symbol": pd.DataFrame([{
                 "symbol": symbol, "name": row.name, "no_fetch": row.no_fetch, "no_auto": row.no_auto,
+                "no_research": row.no_research, "schedule": row.schedule,
                 "prices": summary.prices, "first_date": summary.first_date,
                 "latest_date": summary.latest_date, "latest_price": summary.latest_price,
                 "month_change": summary.month_change, "year_change": summary.year_change,
@@ -17738,9 +17742,9 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
     _hold_tables()
     console = Console(soft_wrap=True)  # a command line or path is copied whole
     console.print(f"[bold]{symbol}[/bold]" + (f": {row.name}" if row.name else ": [red]no name in securities.csv[/red]")
-                  + (" [dim](no_fetch)[/dim]" if row.no_fetch else "")
+                  + (f" [dim]({row.schedule})[/dim]" if row.schedule else "")
                   + (f" [dim](no_auto: `sim symbol add {symbol}` puts it on the schedule)[/dim]"
-                     if row.no_auto else ""))
+                     if row.no_auto and not row.no_fetch else ""))
     if sets:
         weights = Table(title="allocations", header_style="bold")
         weights.add_column("As of", no_wrap=True)

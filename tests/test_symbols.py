@@ -318,9 +318,10 @@ def test_unknown_symbols_are_those_named_nowhere(test_data_dir: Path, add_accoun
 def test_list_and_show_mark_a_no_auto_symbol(test_data_dir: Path) -> None:
     (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nNEWX,New fund,1\n", encoding="utf-8")
     assert symbols.symbol_table(test_data_dir).set_index("symbol").loc["NEWX", "no_auto"]
-    assert "no_auto" in _sim(test_data_dir, "list").output
+    assert "on request" in _sim(test_data_dir, "list").output
     shown = _sim(test_data_dir, "show", "NEWX")
     assert shown.exit_code == 0, shown.output
+    assert "(on request)" in shown.output
     assert "no_auto: `sim symbol add NEWX` puts it on the schedule" in shown.output
 
 
@@ -349,7 +350,23 @@ def test_list_shows_the_no_fetch_mark(test_data_dir: Path) -> None:
     (test_data_dir / "securities.csv").write_text("symbol,name,no_fetch\nXOLD,Old fund,1\n", encoding="utf-8")
     frame = symbols.symbol_table(test_data_dir)
     assert frame.set_index("symbol").loc["XOLD", "no_fetch"]
-    assert "no_fetch" in _sim(test_data_dir, "list").output
+    assert "never fetched" in _sim(test_data_dir, "list").output
+
+
+def test_each_symbol_has_one_schedule(test_data_dir: Path) -> None:
+    # #862: the marks nest, so one column says what the builder does with each.
+    (test_data_dir / "securities.csv").write_text(
+        "symbol,name,no_fetch,no_auto,no_research\n"
+        "AAA,,,,\nBBB,,,,1\nCCC,,,1,1\nDDD,,1,1,1\nCASH,Cash,,,\n", encoding="utf-8")
+    schedule = symbols.symbol_table(test_data_dir).set_index("symbol")["schedule"]
+    assert schedule[["AAA", "BBB", "CCC", "DDD", "CASH"]].tolist() == [
+        "prices + research", "prices only", "on request", "never fetched", ""]
+    listed = _sim(test_data_dir, "list")
+    assert listed.exit_code == 0, listed.output
+    assert "Schedule" in listed.output and "prices only" in listed.output
+    shown = _sim(test_data_dir, "show", "BBB", "--json")
+    assert '"schedule": "prices only"' in shown.output.replace('":"', '": "')
+    assert '"no_research": true' in shown.output.replace('":', '": ').replace(":  ", ": ")
 
 
 
@@ -604,7 +621,7 @@ def test_show_gives_a_no_fetch_symbol_no_fetch_advice(late_prices: Path, add_acc
     add_account_value("Asset_Roth_Alice", lot="late", symbol="LATE", quantity="10", opening_balance="100.00")
     late = _sim(late_prices, "show", "LATE")
     assert late.exit_code == 0, late.output
-    assert "(no_fetch)" in late.output and "start after" not in late.output
+    assert "(never fetched)" in late.output and "start after" not in late.output
     private = _sim(late_prices, "show", "PRIV")
     assert private.exit_code == 0, private.output
     assert "prices: none (marked no_fetch" in private.output and "sim prices fetch" not in private.output

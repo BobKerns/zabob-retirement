@@ -1563,7 +1563,14 @@ clears the mark and puts it on the schedules. Putting it on a lot (`sim
 account lot add`, `sim account lot edit`, an investment or an import) clears
 it too, when no lot held it before, since a symbol you hold is one you
 keep; a symbol some lot already held keeps a mark you gave it. `sim symbol add NEWFD --no-auto` adds a
-symbol with the mark. `sim symbol list` shows the mark under its name.
+symbol with the mark.
+
+`sim symbol list`, `sim symbol show` and `symbols.ipynb` show each
+symbol's **schedule**, what the background builder does with it on its
+own: *prices + research* (the default), *prices only* (`no_research`),
+*on request* (`no_auto`) or *never fetched* (`no_fetch`). The marks nest,
+so a symbol is always in exactly one of these
+([#862](https://github.com/BobKerns/zabob-retirement/issues/862)).
 
 **Queue Research** in `symbols.ipynb` asks the background builder to
 research the symbol next, at any hour, instead of running it in the

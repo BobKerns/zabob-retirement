@@ -31,7 +31,7 @@ from zabob.retirement.sim.loader import _validate_allocations, _validate_securit
 __all__ = [
     "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "allocation_sets", "clear_no_auto_for_new_lots",
     "delete_symbol", "edit_symbol", "lot_holders", "marked_lines", "name_and_mark",
-    "fetch_text", "has_weights", "holders", "latest_set", "leftovers", "no_fetch_symbols",
+    "fetch_text", "has_weights", "schedule_text", "holders", "latest_set", "leftovers", "no_fetch_symbols",
     "normalize_symbol", "parse_weights", "plan_delete", "require_ticker", "security_name", "symbol_table", "unknown",
     "weights_text",
 ]
@@ -166,12 +166,34 @@ def fetch_text(marked: bool, by_hand: bool = False, research_off: bool = False) 
     return "marked no_research: fetched, researched only when named" if research_off else "fetched and researched"
 
 
+# What the background builder does with a symbol on its own (#862): the
+# three marks nest, so each symbol is in exactly one of these.
+SCHEDULE_DEFAULT = "prices + research"
+SCHEDULE_NO_RESEARCH = "prices only"
+SCHEDULE_NO_AUTO = "on request"
+SCHEDULE_NO_FETCH = "never fetched"
+
+
+def schedule_text(no_fetch: bool, no_auto: bool, no_research: bool) -> str:
+    """A symbol's place on the builder's schedules, from its ``no_fetch``,
+    ``no_auto`` and ``no_research`` marks: ``no_fetch`` rules out
+    everything, ``no_auto`` both schedules, ``no_research`` only the
+    monthly research (#862)."""
+    if no_fetch:
+        return SCHEDULE_NO_FETCH
+    if no_auto:
+        return SCHEDULE_NO_AUTO
+    return SCHEDULE_NO_RESEARCH if no_research else SCHEDULE_DEFAULT
+
+
 def symbol_table(data_dir: Path) -> pd.DataFrame:
     """One row per symbol named anywhere: its name, latest weights, prices and
     holders. Columns: ``symbol``, ``name``, ``allocation``, ``allocation_sets``,
     ``prices``, ``latest_price``, ``latest_date`` (the shared ``prices/`` file),
     ``scenario_prices`` (the scenarios with their own), ``held_by``,
-    ``no_fetch`` (#640), ``no_auto`` (#852), ``no_research`` (#866)."""
+    ``no_fetch`` (#640), ``no_auto`` (#852), ``no_research`` (#866), and
+    ``schedule`` (:func:`schedule_text`; blank for CASH and CD, which no
+    schedule takes, #862)."""
     names = {row["symbol"]: row.get("name", "") for row in _read(data_dir / SECURITIES)[1] if row.get("symbol")}
     marked = no_fetch_symbols(data_dir)
     by_hand = no_auto_symbols(data_dir)
@@ -203,10 +225,12 @@ def symbol_table(data_dir: Path) -> pd.DataFrame:
             "scenario_prices": overrides.get(symbol, []),
             "held_by": holders.get(symbol, []), "no_fetch": symbol in marked,
             "no_auto": symbol in by_hand, "no_research": symbol in research_off,
+            "schedule": "" if symbol in NO_PRICE_SYMBOLS else schedule_text(
+                symbol in marked, symbol in by_hand, symbol in research_off),
         })
     columns = ["symbol", "name", "allocation", "allocation_sets", "prices",
                "latest_price", "latest_date", "scenario_prices", "held_by", "no_fetch", "no_auto",
-               "no_research"]
+               "no_research", "schedule"]
     return pd.DataFrame(records, columns=columns)
 
 
