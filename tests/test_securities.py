@@ -41,6 +41,7 @@ def test_the_file_is_optional(test_data_dir: Path, load_test_copy: Callable[[], 
     ("symbol,name\nVTI,A\nVTI,B\n", r"line 3 \(VTI\): duplicate symbol"),
     ("symbol,name,no_fetch\nVTI,A,yes\n", r"line 2 \(VTI\): no_fetch must be 0 or 1"),
     ("symbol,name,no_auto\nVTI,A,2\n", r"line 2 \(VTI\): no_auto must be 0 or 1"),
+    ("symbol,name,no_research\nVTI,A,y\n", r"line 2 \(VTI\): no_research must be 0 or 1"),
     ("symbol,name\n,Apple Inc.\n", r"line 2: missing symbol"),
 ])
 def test_bad_rows_are_rejected(
@@ -51,12 +52,13 @@ def test_bad_rows_are_rejected(
         load_test_copy()
 
 
-def test_a_blank_name_and_the_no_fetch_and_no_auto_marks_load(
+def test_a_blank_name_and_the_three_marks_load(
     test_data_dir: Path, load_test_copy: Callable[[], LoadResult],
 ) -> None:
-    # #640: a row may be there only to mark its symbol no_fetch; #852: or no_auto.
+    # #640: a row may be there only to mark its symbol no_fetch; #852: or no_auto; #866: or no_research.
     (test_data_dir / "securities.csv").write_text(
-        "symbol,name,no_fetch,no_auto\nOLD,,1,\nVTI,Total market,,\nBND,Bonds,0,0\nNEW,,,1\n", encoding="utf-8")
+        "symbol,name,no_fetch,no_auto,no_research\nOLD,,1,,\nVTI,Total market,,,1\nBND,Bonds,0,0,0\nNEW,,,1,\n",
+        encoding="utf-8")
     con = sqlite3.connect(load_test_copy().intent_path)
     try:
         rows = con.execute("SELECT symbol, name, no_fetch FROM security ORDER BY symbol").fetchall()

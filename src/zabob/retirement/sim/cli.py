@@ -17001,6 +17001,10 @@ def symbol_group_command() -> None:
               help="Mark it no_auto in securities.csv: the background builder doesn't fetch its "
                    "prices or research it, though a fetch or research that names it does. "
                    "Without it, adding a symbol already marked clears the mark.")
+@click.option("--no-research/--may-research", "no_research", default=None,
+              help="Mark it no_research in securities.csv, or clear the mark: the background "
+                   "builder fetches its prices but doesn't research it monthly, though a research "
+                   "that names it runs (#866). Left out, a mark already there stays.")
 @click.option("--provider", "provider_name", default="yahoo", show_default=True,
               type=click.Choice(sorted(prices.PRICE_PROVIDERS)), help="Where prices come from.")
 @click.option("--since", "since_text", default=None, metavar="YYYY-MM-DD",
@@ -17009,8 +17013,8 @@ def symbol_group_command() -> None:
               default=None, help="Data repo (default: the one `sim switch` shows)")
 def symbol_add_command(
     symbol: str | None, name: str | None, weight_specs: tuple[str, ...], as_of: str | None,
-    fetch: bool, never_fetch: bool, no_auto: bool, provider_name: str, since_text: str | None,
-    data_dir: Path | None,
+    fetch: bool, never_fetch: bool, no_auto: bool, no_research: bool | None, provider_name: str,
+    since_text: str | None, data_dir: Path | None,
 ) -> None:
     """Add a stock or fund: its name, its asset-class weights and its prices.
 
@@ -17026,6 +17030,8 @@ def symbol_add_command(
     and monthly research (#852). A fetch or research that names a symbol the
     data repo didn't know marks it no_auto, keeping it off them; adding it
     clears the mark (as putting it on a lot does), and --no-auto sets it.
+    --no-research keeps it on the daily fetch but off the monthly research,
+    which costs about 150k tokens a run (#866).
     """
     data = _resolve_data_dir(data_dir)
     guided = symbol is None
@@ -17035,7 +17041,7 @@ def symbol_add_command(
     try:
         weights = symbols.parse_weights(list(weight_specs))
         added = symbols.add_symbol(data, symbol, name=name, weights=weights, as_of=as_of,
-                                   no_fetch=never_fetch, no_auto=no_auto)
+                                   no_fetch=never_fetch, no_auto=no_auto, no_research=no_research)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from None
     symbol = added.symbol
@@ -17046,6 +17052,12 @@ def symbol_add_command(
         click.echo(f"{symbol}: named {name!r} in securities.csv")
     if never_fetch:
         click.echo(f"{symbol}: marked no_fetch in securities.csv")
+    if added.research == "set":
+        click.echo(f"{symbol}: marked no_research in securities.csv: the background builder fetches its "
+                   "prices but doesn't research it")
+    elif added.research == "cleared":
+        click.echo(f"{symbol}: no_research cleared in securities.csv: the background builder researches "
+                   "it monthly")
     if added.auto == "set":
         click.echo(f"{symbol}: marked no_auto in securities.csv: the background builder leaves it alone")
     elif added.auto == "cleared":
@@ -17071,6 +17083,8 @@ def symbol_add_command(
             words += ["--as-of", as_of]
         if no_auto:
             words.append("--no-auto")
+        if no_research is not None:
+            words.append("--no-research" if no_research else "--may-research")
         if never_fetch:
             words.append("--never-fetch")
         elif not fetch:
@@ -17136,6 +17150,9 @@ def _ask_month(question: str) -> str | None:
 @click.option("--never-fetch/--may-fetch", "no_fetch", default=None,
               help="Mark it no_fetch in securities.csv, or clear the mark: a marked symbol's "
                    "prices are fetched, and it is researched, only when it is named.")
+@click.option("--no-research/--may-research", "no_research", default=None,
+              help="Mark it no_research in securities.csv, or clear the mark: a marked symbol's "
+                   "prices are fetched as usual, but it is researched only when it is named (#866).")
 @click.option("--weight", "weight_specs", multiple=True, metavar="CLASS=PERCENT",
               help="Its share in one asset class (repeatable); together they make a whole new "
                    "set, adding up to 100%. Without --as-of, they correct its latest set.")
@@ -17145,16 +17162,19 @@ def _ask_month(question: str) -> str | None:
 @click.option("--data-dir", type=click.Path(exists=True, file_okay=False, path_type=Path),
               default=None, help="Data repo (default: the one `sim switch` shows)")
 def symbol_edit_command(
-    symbol: str | None, name: str | None, no_fetch: bool | None,
+    symbol: str | None, name: str | None, no_fetch: bool | None, no_research: bool | None,
     weight_specs: tuple[str, ...], as_of: str | None, data_dir: Path | None,
 ) -> None:
-    """Change a symbol: its name, its no_fetch mark, or its asset-class weights.
+    """Change a symbol: its name, its no_fetch or no_research mark, or its asset-class weights.
 
     With no options, shows what it has and asks for each. A symbol with no
     securities.csv row gets one, unnamed unless a name is given. A symbol
     marked no_fetch (one nothing can price, or an obsolete one) is skipped by
     `sim prices fetch` with no symbol named and by the background builder's
     price fetch and research; naming it runs it anyway, with a warning (#640).
+    One marked no_research has its prices fetched as usual but is left out of
+    the builder's monthly research, which costs about 150k tokens a run;
+    `sim symbol research SYMBOL` still runs it (#866).
 
     --weight writes a whole set of weights to allocations.csv (#191). With
     --as-of it replaces that month's set, or adds a new dated one (a fund's
@@ -17172,18 +17192,23 @@ def symbol_edit_command(
         raise click.UsageError(str(exc)) from None
     if as_of is not None and not weights:
         raise click.UsageError("--as-of dates a set of weights; give --weight too")
-    if name is None and no_fetch is None and not weights:
+    if name is None and no_fetch is None and no_research is None and not weights:
         current = symbols.security_name(data, symbol)
         marked = symbol in prices.no_fetch_symbols(data)
         latest = symbols.latest_set(data, symbol)
         shown = symbols.weights_text(*latest) if latest else "(none)"
         by_hand = symbol in prices.no_auto_symbols(data)
-        click.echo(f"{symbol}: name {current or '(none)'}; {symbols.fetch_text(marked, by_hand)}; "
-                   f"weights {shown}")
+        research_off = symbol in prices.no_research_symbols(data)
+        click.echo(f"{symbol}: name {current or '(none)'}; "
+                   f"{symbols.fetch_text(marked, by_hand, research_off)}; weights {shown}")
         name = click.prompt("name (blank: none)", default=current or "",
                             show_default=bool(current)).strip()
         no_fetch = click.confirm("mark it no_fetch (no price fetch or research unless named)?",
                                  default=marked)
+        if not no_fetch and not by_hand:  # no_fetch and no_auto already keep it out of research
+            no_research = click.confirm(
+                "mark it no_research (prices fetched, but no monthly research unless named)?",
+                default=research_off)
         weights = symbols.parse_weights(list(_ask_weights(
             "new weights (blank: keep)", "e.g. stock_us=60% bond=40%; together a whole set, adding up to 100%")))
         if weights:
@@ -17192,14 +17217,14 @@ def symbol_edit_command(
                 "the latest set" if latest else "a set for every date")
             as_of = _ask_month(f"as of YYYY-MM (blank: {where})")
     try:
-        edited = symbols.edit_symbol(data, symbol, name=name, no_fetch=no_fetch,
+        edited = symbols.edit_symbol(data, symbol, name=name, no_fetch=no_fetch, no_research=no_research,
                                      weights=weights or None, as_of=as_of)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from None
     if edited.named:
-        mark = symbol in prices.no_fetch_symbols(data)
-        click.echo(f"{symbol}: name {symbols.security_name(data, symbol) or '(none)'}; "
-                   f"{symbols.fetch_text(mark, symbol in prices.no_auto_symbols(data))} (securities.csv)")
+        status = symbols.fetch_text(symbol in prices.no_fetch_symbols(data), symbol in prices.no_auto_symbols(data),
+                                    symbol in prices.no_research_symbols(data))
+        click.echo(f"{symbol}: name {symbols.security_name(data, symbol) or '(none)'}; {status} (securities.csv)")
     if edited.as_of is not None:
         dated = f"as of {edited.as_of}" if edited.as_of else "for every date"
         click.echo(f"{symbol}: {', '.join(f'{c} {w}' for c, w in weights.items())} {dated} "
@@ -17592,9 +17617,11 @@ def symbol_list_command(data_dir: Path | None) -> None:
     A symbol appears if any of securities.csv, allocations.csv, prices/, a
     scenario's own prices/ or its account_lots.csv names it. A missing
     allocation or price is shown in red, since `sim allocation` or a lot's
-    opening balance needs it; CASH and CD need no prices. A symbol marked
-    no_fetch (`sim symbol edit --never-fetch`) or no_auto (looked up by
-    name, not yet added with `sim symbol add`; #852) says so under its name.
+    opening balance needs it; CASH and CD need no prices. Schedule is what
+    the background builder does with it on its own (#862): prices +
+    research; prices only (no_research, `sim symbol edit --no-research`);
+    on request (no_auto: looked up by name, not yet added with `sim symbol
+    add`); never fetched (no_fetch, `sim symbol edit --never-fetch`).
     """
     from rich.console import Console
     from rich.table import Table
@@ -17609,11 +17636,12 @@ def symbol_list_command(data_dir: Path | None) -> None:
         return
     table = Table(title="symbols", header_style="bold")
     for column, justify in (("Symbol", "left"), ("Name", "left"), ("Allocation (latest)", "left"),
-                            ("Prices", "right"), ("Latest price", "right"), ("Held by", "left")):
-        table.add_column(column, justify=justify)
+                            ("Prices", "right"), ("Latest price", "right"), ("Schedule", "left"),
+                            ("Held by", "left")):
+        table.add_column(column, justify=justify, no_wrap=column == "Schedule")  # a word or two each
     for r in named_rows(frame):
-        name = r.name + ("\n[dim]no_fetch[/dim]" if r.no_fetch else "") \
-            + ("\n[dim]no_auto[/dim]" if r.no_auto else "")
+        # The default dim, so a symbol off a schedule stands out.
+        schedule = f"[dim]{r.schedule}[/dim]" if r.schedule == symbols.SCHEDULE_DEFAULT else r.schedule or "-"
         allocation = r.allocation or "[red]none[/red]"
         if r.allocation_sets > 1:
             allocation += f" [dim]+{r.allocation_sets - 1} earlier[/dim]"
@@ -17626,7 +17654,7 @@ def symbol_list_command(data_dir: Path | None) -> None:
         if r.scenario_prices:
             count += f"\n[dim]own file in {', '.join(r.scenario_prices)}[/dim]"
         latest = f"{r.latest_price} ({r.latest_date})" if r.latest_date else ""
-        table.add_row(r.symbol, name, allocation, count, latest, "\n".join(r.held_by))
+        table.add_row(r.symbol, r.name, allocation, count, latest, schedule, "\n".join(r.held_by))
     Console().print(table)
 
 
@@ -17643,7 +17671,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
                         as_graph: bool, graph_file: Path | None, zero: bool) -> None:
     """Show what the data repo says about one symbol (#839).
 
-    Its name in securities.csv (and a no_fetch or no_auto mark), every set of weights
+    Its name in securities.csv and its schedule (as `sim symbol list` shows it), every set of weights
     in allocations.csv (latest first), the lots holding it in each
     scenario, its stored prices (how many, from when to when, the latest
     and how far it has moved since the last month-end and year-end; a
@@ -17697,6 +17725,7 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
         output.emit({
             "symbol": pd.DataFrame([{
                 "symbol": symbol, "name": row.name, "no_fetch": row.no_fetch, "no_auto": row.no_auto,
+                "no_research": row.no_research, "schedule": row.schedule,
                 "prices": summary.prices, "first_date": summary.first_date,
                 "latest_date": summary.latest_date, "latest_price": summary.latest_price,
                 "month_change": summary.month_change, "year_change": summary.year_change,
@@ -17713,9 +17742,9 @@ def symbol_show_command(symbol: str | None, since_text: str | None, data_dir: Pa
     _hold_tables()
     console = Console(soft_wrap=True)  # a command line or path is copied whole
     console.print(f"[bold]{symbol}[/bold]" + (f": {row.name}" if row.name else ": [red]no name in securities.csv[/red]")
-                  + (" [dim](no_fetch)[/dim]" if row.no_fetch else "")
+                  + (f" [dim]({row.schedule})[/dim]" if row.schedule else "")
                   + (f" [dim](no_auto: `sim symbol add {symbol}` puts it on the schedule)[/dim]"
-                     if row.no_auto else ""))
+                     if row.no_auto and not row.no_fetch else ""))
     if sets:
         weights = Table(title="allocations", header_style="bold")
         weights.add_column("As of", no_wrap=True)

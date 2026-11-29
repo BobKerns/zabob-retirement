@@ -7,7 +7,8 @@ researches one symbol a day itself (Bob, #640):
 
 - **Which**: every ticker the data repo names (``securities.csv``,
   ``allocations.csv``, a price file, a lot), less the ones marked
-  ``no_fetch``, CASH and CD. A symbol is due when its latest research is more
+  ``no_fetch``, ``no_auto`` or ``no_research`` (#866, prices still fetched),
+  CASH and CD. A symbol is due when its latest research is more
   than a month old, or it has none. Each day takes the due symbol whose
   research, or failed try, is oldest; with more symbols than days in a month
   the cycle simply takes longer.
@@ -208,13 +209,15 @@ def day_of(now: datetime) -> date | None:
 
 def candidates(data_dir: Path) -> list[str]:
     """The tickers the schedule researches: every one the data repo names,
-    less those marked ``no_fetch``; CASH, CD and ``account:lot`` keys aren't
-    tickers."""
+    less those marked ``no_fetch``, ``no_auto`` (#852) or ``no_research``
+    (#866); CASH, CD and ``account:lot`` keys aren't tickers."""
     from zabob.retirement.sim import prices
 
     held = set(prices.prices_in_use(data_dir / "scenarios").symbols) \
         if (data_dir / "scenarios").is_dir() else set()
-    return prices.fetchable(data_dir, held | set(prices.known_symbols(data_dir)))
+    skipped = prices.no_research_symbols(data_dir)
+    return [s for s in prices.fetchable(data_dir, held | set(prices.known_symbols(data_dir)))
+            if s not in skipped]
 
 
 def last_researched(data_dir: Path) -> dict[str, float]:
