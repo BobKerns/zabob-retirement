@@ -184,6 +184,13 @@ def test_a_conflict_exits_1_and_leaves_ours(toy_files, capsys):
     assert "runs/alice.sqlite3: can't merge: table step" in capsys.readouterr().err
 
 
+def test_a_file_not_a_database_conflicts(toy_files, capsys):
+    ours, theirs = toy_files(3, 8)
+    theirs.write_text("not a database", encoding="utf-8")
+    assert run_merge.main(["base", str(ours), str(theirs)], SPEC) == 1
+    assert "can't merge: theirs.sqlite3 isn't a SQLite database" in capsys.readouterr().err
+
+
 def test_sim_runs_it_before_the_cli_loads():
     """git runs a merge driver once per file, so it skips the CLI's load."""
     code = ("import sys; sys.argv = ['sim', '_merge-run']; "
@@ -223,6 +230,10 @@ def test_a_real_run_merges_with_its_longer_self(horizon_runs):
     drawdown's forecast rows differ, and RUN_SPEC allows exactly those."""
     short, long = horizon_runs
     with closing(sqlite3.connect(short)) as a, closing(sqlite3.connect(long)) as b:
+        # Loads a second apart stamp different times; make them differ always.
+        for table, column in (("calendar", "created_at"), ("scenario", "created_at"),
+                              ("intent_manifest", "loaded_at"), ("simulation_run", "started_at")):
+            a.execute(f"UPDATE {table} SET {column} = '2000-01-01T00:00:00'")
         assert newer_side(a, b, run_merge.RUN_SPEC) == "theirs"
         assert newer_side(b, a, run_merge.RUN_SPEC) == "ours"
         assert a.execute("SELECT count(*) FROM tax_year_summary").fetchone()[0] > 0

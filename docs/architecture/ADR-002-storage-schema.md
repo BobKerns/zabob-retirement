@@ -1211,9 +1211,20 @@ Indexes are deliberately conservative — chosen for the queries the views gener
 
 ### Schema changes
 
-There are no migrations: the database files are always generated, never upgraded. The schema is applied whole (`apply_intent_schema` / `apply_run_schema`), and `SCHEMA_VERSION` in `schema.py` is bumped on each change, including a change to a batch's `draws.sqlite3` (`draws_db.DRAWS_DDL`). An intent file is rebuilt from the CSVs on every `sim load`, so it always matches the current code. A run file isn't upgraded: to compare runs across a schema change, re-run the older scenario. Generating from the CSVs every time is simpler and more reliable than maintaining migrations, and the CSVs are the source of truth anyway.
+There are no migrations: the database files are always generated, never upgraded. The schema is applied whole (`apply_intent_schema` / `apply_run_schema`), and `SCHEMA_VERSION` in `schema.py` is bumped on each change, including a change to a batch's `draws.sqlite3` (`draws_db.DRAWS_DDL`). A new run-file table also gets a merge rule in `run_merge.RUN_SPEC` (§Merging run databases). An intent file is rebuilt from the CSVs on every `sim load`, so it always matches the current code. A run file isn't upgraded: to compare runs across a schema change, re-run the older scenario. Generating from the CSVs every time is simpler and more reliable than maintaining migrations, and the CSVs are the source of truth anyway.
 
 Readers assume the current schema. Code that reads an intent file, a run file, an ensemble member or a batch's draws database has no fallback for a file written under an earlier `SCHEMA_VERSION`, such as a missing table or column, and no test fakes one: an older file is re-run, not read. The two batch caches are rebuilt instead of read when out of date: `draws.sqlite3` when its `batch.schema_version` isn't the current one, the series store when another code version wrote it ([ADR-006](ADR-006-ensemble-scenarios.md) §8). A reader still tells an intent file from a run file by the tables only a run file has. This is the practice before the simulator's public release; after it, other people's files will outlive a schema change, and readers will need a policy for them.
+
+### Merging run databases
+
+A run file is never committed today, but #857's "run so far" database will be: state appended at each roll, which two clones can each extend. `sim/run_merge.py` is the git merge driver for such files ([#869](https://github.com/BobKerns/zabob-retirement/issues/869)): it accepts one side's history being the start of the other's, keeps the longer file whole, and calls anything else a conflict. A `MergeSpec` declares every table:
+
+- **`Static`**: both sides' rows match, apart from named columns (timestamps, the scenario's `end`, provenance that differs between clones and rolls).
+- **`Growing`**: rows in a declared order, the shorter side's the longer side's first rows. `revisable` columns mark a period the shorter side hasn't finished (the engine sums the final tax year at the end, partial or not), and its rows for the last such value may differ. `forecast` is an SQL condition for rows that depend on the run's horizon rather than its history (the after-tax drawdown's `*_drawdown_*` rows in `tax_year_summary` price every year against the whole run), which aren't compared.
+
+The spec's `clock` table (`simulation_step`) decides which side is longer, and every other table must agree. A table on one side only, a table whose columns differ, and a table the spec doesn't name are conflicts, so a new table needs a rule: `tests/test_run_merge.py` checks that `RUN_SPEC` names every table `apply_run_schema` makes. The base version isn't read; a prefix needs no common ancestor.
+
+`RUN_SPEC` describes today's run files, standing in for the run-so-far database's own schema. Two of its rules show what that schema has to change: the snapshot tables are compared whole, which holds only while load assigns the same integer ids, and `run_args_json` isn't compared because its negative-balance warnings grow with the run. Git runs the driver as `sim _merge-run %O %A %B %P` (exit 0 merged, 1 conflict, 2 usage), dispatched by `sim`'s launcher before the CLI loads; no data repo is configured to use it yet.
 
 ## Consequences
 

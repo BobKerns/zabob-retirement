@@ -49,6 +49,7 @@ from pathlib import Path
 __all__ = ["Growing", "MergeConflict", "MergeSpec", "RUN_SPEC", "Static", "main", "merge_runs", "newer_side"]
 
 USAGE = "usage: sim _merge-run BASE OURS THEIRS [PATH]"
+_SQLITE_HEADER = b"SQLite format 3\x00"
 
 
 @dataclass(frozen=True)
@@ -152,6 +153,10 @@ def newer_side(ours: sqlite3.Connection, theirs: sqlite3.Connection, spec: Merge
 def merge_runs(ours: Path, theirs: Path, spec: MergeSpec) -> str:
     """Merge ``theirs`` into ``ours`` in place, as git expects of a driver:
     ``ours`` ends up as the longer history. Returns the side kept."""
+    for path in (ours, theirs):
+        with path.open("rb") as f:
+            if f.read(len(_SQLITE_HEADER)) != _SQLITE_HEADER:
+                raise MergeConflict(f"{path.name} isn't a SQLite database")
     with (closing(sqlite3.connect(f"file:{ours}?mode=ro", uri=True)) as a,
           closing(sqlite3.connect(f"file:{theirs}?mode=ro", uri=True)) as b):
         side = newer_side(a, b, spec)
@@ -180,12 +185,15 @@ _PROVENANCE = frozenset({
 RUN_SPEC = MergeSpec(clock="simulation_step", tables={
     **{name: Static() for name in (
         "person", "security", "security_allocation", "account", "chain", "chain_steps",
-        "account_lot", "calendar", "calendar_event", "scheduled_transaction", "tax_jurisdiction",
+        "account_lot", "calendar_event", "scheduled_transaction", "tax_jurisdiction",
         "residence", "aux_table", "person_lifespan", "year_to_date", "tag", "account_tag",
         "scheduled_transaction_tag", "calendar_event_tag", "strategy_source", "tax_source",
         "strategy", "strategy_trigger", "strategy_vary", "strategy_disabled", "allocation_target",
-        "ensemble_manifest", "ensemble_draw", "ensemble_tail_scale", "ensemble_path_shock",
+        "ensemble_draw", "ensemble_tail_scale", "ensemble_path_shock",
         "load_warning")},
+    # Stamped when loaded, so two loads of the same data differ.
+    "calendar": Static(ignore=frozenset({"created_at"})),
+    "ensemble_manifest": Static(ignore=frozenset({"generated_at"})),
     "scenario": Static(ignore=frozenset({"end", "created_at"})),
     "intent_manifest": Static(ignore=_PROVENANCE),
     # run_args_json holds the negative-balance warnings, which grow with the
@@ -223,7 +231,7 @@ def main(argv: Sequence[str] | None = None, spec: MergeSpec = RUN_SPEC) -> int:
     _, ours, theirs, *where = args
     try:
         merge_runs(Path(ours), Path(theirs), spec)
-    except (MergeConflict, sqlite3.DatabaseError) as exc:
+    except (MergeConflict, sqlite3.DatabaseError, OSError) as exc:
         print(f"{where[0] if where else ours}: can't merge: {exc}", file=sys.stderr)
         return 1
     return 0
