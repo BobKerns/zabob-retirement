@@ -234,8 +234,9 @@ def no_research_symbols(data_dir: Path) -> set[str]:
 
 def fetchable(data_dir: Path, symbols: Iterable[str]) -> list[str]:
     """``symbols`` less the ones marked ``no_fetch`` (#640) or ``no_auto``
-    (#852), sorted: what a fetch or research with no symbol named takes,
-    the background builder's included."""
+    (#852), sorted: what a fetch with no symbol named takes, the background
+    builder's included. Research takes fewer: ``research_schedule.candidates``
+    also leaves out ``no_research`` (#866)."""
     return sorted(set(symbols) - no_fetch_symbols(data_dir) - no_auto_symbols(data_dir))
 
 

@@ -17205,7 +17205,7 @@ def symbol_edit_command(
                             show_default=bool(current)).strip()
         no_fetch = click.confirm("mark it no_fetch (no price fetch or research unless named)?",
                                  default=marked)
-        if not no_fetch:  # no_fetch already keeps it out of research
+        if not no_fetch and not by_hand:  # no_fetch and no_auto already keep it out of research
             no_research = click.confirm(
                 "mark it no_research (prices fetched, but no monthly research unless named)?",
                 default=research_off)

@@ -241,6 +241,11 @@ def test_guided_edit_asks_for_no_research(test_data_dir: Path) -> None:
     assert result.exit_code == 0, result.output
     assert "mark it no_research" in result.output
     assert prices.no_research_symbols(test_data_dir) == {"NEWX"}
+    # no_auto already keeps it off the research schedule, so it isn't asked.
+    (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nNEWX,New fund,1\n", encoding="utf-8")
+    by_hand = _sim(test_data_dir, "edit", "NEWX", input="\nn\n\n")
+    assert by_hand.exit_code == 0, by_hand.output
+    assert "mark it no_research" not in by_hand.output
 
 
 def test_putting_a_symbol_on_a_lot_clears_no_auto_but_a_held_one_keeps_it(

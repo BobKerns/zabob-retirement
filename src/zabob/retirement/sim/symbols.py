@@ -167,7 +167,8 @@ def fetch_text(marked: bool, by_hand: bool = False, research_off: bool = False) 
 
 
 # What the background builder does with a symbol on its own (#862): the
-# three marks nest, so each symbol is in exactly one of these.
+# three marks nest, so each symbol is in exactly one of these (CASH and CD,
+# which need no prices, have none).
 SCHEDULE_DEFAULT = "prices + research"
 SCHEDULE_NO_RESEARCH = "prices only"
 SCHEDULE_NO_AUTO = "on request"

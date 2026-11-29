@@ -1569,7 +1569,8 @@ symbol with the mark.
 symbol's **schedule**, what the background builder does with it on its
 own: *prices + research* (the default), *prices only* (`no_research`),
 *on request* (`no_auto`) or *never fetched* (`no_fetch`). The marks nest,
-so a symbol is always in exactly one of these
+so a symbol is always in exactly one of these (CASH and CD, which need
+no prices, show `-`)
 ([#862](https://github.com/BobKerns/zabob-retirement/issues/862)).
 
 **Queue Research** in `symbols.ipynb` asks the background builder to
