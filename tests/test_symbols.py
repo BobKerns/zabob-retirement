@@ -190,6 +190,108 @@ def test_add_never_fetch_marks_the_row_and_fetches_nothing(test_data_dir: Path, 
     assert not (test_data_dir / "prices" / "security_price__XOLD.csv").exists()
 
 
+def test_add_clears_no_auto_and_no_auto_sets_it(test_data_dir: Path, load_test_copy) -> None:
+    # #852: adding puts it on the builder's schedules.
+    (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nNEWX,New fund,1\n", encoding="utf-8")
+    result = _sim(test_data_dir, "add", "NEWX", "--no-fetch")
+    assert result.exit_code == 0, result.output
+    assert "NEWX: no_auto cleared" in result.output
+    assert prices.no_auto_symbols(test_data_dir) == set()
+    assert symbols.security_name(test_data_dir, "NEWX") == "New fund"  # kept
+    marked = _sim(test_data_dir, "add", "NEWX", "--no-fetch", "--no-auto")
+    assert marked.exit_code == 0, marked.output
+    assert "NEWX: marked no_auto" in marked.output
+    fresh = _sim(test_data_dir, "add", "OTHER", "--no-fetch", "--no-auto")
+    assert fresh.exit_code == 0, fresh.output
+    assert prices.no_auto_symbols(test_data_dir) == {"NEWX", "OTHER"}
+    load_test_copy()  # what it wrote loads
+    # Neither edit nor a weights write clears it.
+    assert _sim(test_data_dir, "edit", "NEWX", "--weight", "bond=100%").exit_code == 0
+    assert "NEWX" in prices.no_auto_symbols(test_data_dir)
+    assert "marked no_auto" in _sim(test_data_dir, "edit", "NEWX", "--name", "Renamed").output
+
+
+def test_putting_a_symbol_on_a_lot_clears_no_auto_but_a_held_one_keeps_it(
+    test_data_dir: Path, add_account_value,
+) -> None:
+    # #852 (Bob): a symbol on a lot is one kept; one already held stays marked on purpose.
+    add_account_value("Asset_Roth_Alice", lot="held", symbol="KEPT", opening_balance="1.00")
+    (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nKEPT,,1\nNEWX,New fund,1\n",
+                                                   encoding="utf-8")
+    result = CliRunner().invoke(main, ["sim", "account", "lot", "add", "Asset_Roth_Alice", "fresh",
+                                       "--symbol", "NEWX", "--opening-balance", "100", "--subkind", "roth_ira",
+                                       "--scenario", "retire_alice", "--data-dir", str(test_data_dir)],
+                                terminal_width=200)
+    assert result.exit_code == 0, result.output
+    assert "NEWX: no_auto cleared in securities.csv, since a lot now holds it" in result.output
+    assert prices.no_auto_symbols(test_data_dir) == {"KEPT"}
+    # Another lot for a symbol a lot held already keeps a mark given on purpose.
+    second = CliRunner().invoke(main, ["sim", "account", "lot", "add", "Asset_Roth_Alice", "more",
+                                       "--symbol", "KEPT", "--opening-balance", "5", "--subkind", "roth_ira",
+                                       "--scenario", "retire_alice", "--data-dir", str(test_data_dir)],
+                                terminal_width=200)
+    assert second.exit_code == 0, second.output
+    assert prices.no_auto_symbols(test_data_dir) == {"KEPT"}
+    # An edit that leaves the symbols where they were clears nothing.
+    edited = CliRunner().invoke(main, ["sim", "account", "lot", "edit", "Asset_Roth_Alice", "held",
+                                       "--opening-balance", "2.00", "--scenario", "retire_alice",
+                                       "--data-dir", str(test_data_dir)], terminal_width=200)
+    assert edited.exit_code == 0, edited.output
+    assert prices.no_auto_symbols(test_data_dir) == {"KEPT"}
+
+
+def test_add_names_a_symbol_whose_row_has_no_name(test_data_dir: Path) -> None:
+    (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nNEWX,,1\n", encoding="utf-8")
+    result = _sim(test_data_dir, "add", "NEWX", "--no-fetch", "--name", "New fund")
+    assert result.exit_code == 0, result.output
+    assert symbols.security_name(test_data_dir, "NEWX") == "New fund"
+    assert prices.no_auto_symbols(test_data_dir) == set()
+
+
+def test_add_takes_a_name_in_place_of_the_one_a_look_up_found(test_data_dir: Path, provider: None) -> None:
+    # #852: the look-up named it; adding it with a name of your own isn't refused.
+    (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nNEWX,Provider Name,1\n",
+                                                   encoding="utf-8")
+    result = _sim(test_data_dir, "add", "NEWX", "--no-fetch", "--name", "My Fund", "--weight", "stock_us=100%")
+    assert result.exit_code == 0, result.output
+    assert "named 'My Fund' in securities.csv, in place of 'Provider Name'" in result.output
+    assert symbols.security_name(test_data_dir, "NEWX") == "My Fund"
+    assert prices.no_auto_symbols(test_data_dir) == set()
+    assert symbols.latest_set(test_data_dir, "NEWX") is not None
+    # The same name again is no change; another one, on a row not marked, is still refused.
+    assert _sim(test_data_dir, "add", "NEWX", "--no-fetch", "--name", "My Fund").exit_code == 0
+    assert "already in securities.csv" in _sim(test_data_dir, "add", "NEWX", "--no-fetch", "--name", "X").output
+
+
+def test_add_of_a_symbol_with_no_other_trace_writes_its_row(test_data_dir: Path) -> None:
+    # #852: so a research's mark waiting to merge finds it named.
+    result = _sim(test_data_dir, "add", "LONE", "--no-fetch")
+    assert result.exit_code == 0, result.output
+    assert symbols.security_name(test_data_dir, "LONE") == ""
+
+
+def test_require_ticker_refuses_cash_cd_and_lot_keys() -> None:
+    assert symbols.require_ticker("vti") == "VTI"
+    for key in ("CASH", "cd", "Acct:lot"):
+        with pytest.raises(ValueError, match="isn't a ticker"):
+            symbols.require_ticker(key)
+
+
+def test_unknown_symbols_are_those_named_nowhere(test_data_dir: Path, add_account_value) -> None:
+    (test_data_dir / "securities.csv").write_text("symbol,name\nQQQ,Q\n", encoding="utf-8")
+    add_account_value("Asset_Roth_Alice", lot="x", symbol="HELD", opening_balance="1.00")
+    assert symbols.unknown(test_data_dir, {"QQQ", "HELD", "NEWX", "CASH", "Acct:lot"}) == {"NEWX"}
+
+
+def test_list_and_show_mark_a_no_auto_symbol(test_data_dir: Path) -> None:
+    (test_data_dir / "securities.csv").write_text("symbol,name,no_auto\nNEWX,New fund,1\n", encoding="utf-8")
+    assert symbols.symbol_table(test_data_dir).set_index("symbol").loc["NEWX", "no_auto"]
+    assert "no_auto" in _sim(test_data_dir, "list").output
+    shown = _sim(test_data_dir, "show", "NEWX")
+    assert shown.exit_code == 0, shown.output
+    assert "no_auto: `sim symbol add NEWX` puts it on the schedule" in shown.output
+
+
 def test_edit_marks_a_symbol_with_no_row_and_clears_the_mark(test_data_dir: Path, load_test_copy) -> None:
     (test_data_dir / "securities.csv").write_text("symbol,name\nVTI,Total market\n", encoding="utf-8")
     result = _sim(test_data_dir, "edit", "gone", "--never-fetch")

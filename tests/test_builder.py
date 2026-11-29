@@ -1187,3 +1187,33 @@ def test_the_timer_catches_up_when_no_daemon_runs(
     monkeypatch.setattr(builder, "daemon_alive", lambda _paths: True)
     CliRunner().invoke(sim_group_command, ["builder", "tick", "--data-dir", str(data_dir)])
     assert calls == [data_dir]  # the daemon does it
+
+
+def test_the_daemon_researches_a_queued_symbol_a_minute_after_the_last_run(
+    daemon: builder._Daemon, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #852: Queue Research in symbols.ipynb waits a minute behind the last run, not an hour.
+    import time
+
+    from zabob.retirement.sim import research_schedule
+
+    lines: list[str] = []
+    daemon.echo = lines.append
+    builder._write_json(daemon.paths.config, {"data_dir": str(daemon.data_dir), "research": True})
+    monkeypatch.delenv(research_schedule.SWITCH_ENV, raising=False)
+    monkeypatch.setattr(research_schedule, "merge_pending", lambda *_a: [])
+    monkeypatch.setattr(research_schedule, "due", lambda *_a: True)
+    daemon.research_ended = time.monotonic() - 120  # one ended two minutes ago
+    daemon.research_tick(True)
+    assert daemon.researcher is None
+    monkeypatch.setattr(research_schedule, "queued", lambda _state: ["NEWX"])
+    daemon.research_ended = time.monotonic()  # just now: not again in the same breath
+    daemon.research_tick(True)
+    assert daemon.researcher is None
+    daemon.research_ended = time.monotonic() - builder.QUEUED_RESEARCH_PAUSE - 1
+    daemon.research_tick(True)
+    assert daemon.researcher is not None and any("researching a symbol" in line for line in lines)
+    daemon.researcher.wait(timeout=10)
+    monkeypatch.setattr(research_schedule, "queued", lambda _state: [])  # the run took it
+    daemon.research_tick(False)
+    assert daemon.researcher is None and any(line.endswith("researched a symbol") for line in lines)

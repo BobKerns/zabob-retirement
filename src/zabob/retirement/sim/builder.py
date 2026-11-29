@@ -508,6 +508,10 @@ def note_behind(state_dir: Path, echo: Callable[[str], None] | None = None) -> N
          f"(git pull, on {branch})")
 
 
+# How long after a research run ends a queued one may start (#852).
+QUEUED_RESEARCH_PAUSE = 60.0
+
+
 # -- requests ----------------------------------------------------------------
 
 
@@ -617,6 +621,37 @@ def notify(data_dir: Path, *, start: bool = True) -> str:
         return "background builder isn't running"
     spawn_daemon(paths, data_dir)
     return "started the background builder"
+
+
+def queue_research(data_dir: Path, symbol: str) -> tuple[float, str]:
+    """#852: leave ``symbol`` for the background builder to research next,
+    and wake it (starting it if need be). Returns when it was queued and a
+    line saying what happened; raises ``ResearchScheduleError`` saying why
+    this workspace's builder can't research it."""
+    from zabob.retirement.sim import research_schedule
+
+    if switched_off():
+        raise research_schedule.ResearchScheduleError(f"background builds are off ({BUILDER_SWITCH_ENV}=off)")
+    paths = BuilderPaths.for_data(data_dir)
+    config = read_config(paths)
+    if config is None:
+        raise research_schedule.ResearchScheduleError(
+            "background builds aren't installed here (sim builder install)")
+    if not research_schedule.configured(config):
+        why = (f"{research_schedule.SWITCH_ENV}=off" if research_schedule.switched_off()
+               else "sim builder install --no-research")
+        raise research_schedule.ResearchScheduleError(f"the background builder doesn't research here ({why})")
+    if not research_schedule.enabled(config):
+        raise research_schedule.ResearchScheduleError(
+            "another computer's builder writes for this data repo (sim builder status); queue it there")
+    from zabob.retirement.sim import symbols
+
+    try:
+        symbol = symbols.require_ticker(symbol)
+    except ValueError as exc:
+        raise research_schedule.ResearchScheduleError(str(exc)) from None
+    made = research_schedule.queue(data_dir, symbol)
+    return made, notify(data_dir)
 
 
 # -- holds -------------------------------------------------------------------------
@@ -1140,8 +1175,15 @@ class _Daemon:
             for line in merged:
                 self.log(line)
         # One that crashed before recording its day isn't started again
-        # every minute: an hour later, as a failed fetch is.
-        if not research_schedule.enabled(config) or time.monotonic() - self.research_ended < 3600 \
+        # every minute: an hour later, as a failed fetch is. A queued symbol
+        # (#852) waits only a minute: a run that couldn't take it (another
+        # research holds the lock, the run crashed at start) mustn't be
+        # started again and again in the same breath.
+        if not research_schedule.enabled(config):
+            return
+        waiting = research_schedule.queued(research_schedule.read_state(self.data_dir))
+        pause = QUEUED_RESEARCH_PAUSE if waiting else 3600
+        if time.monotonic() - self.research_ended < pause \
                 or not research_schedule.due(self.data_dir, config, datetime.now(UTC)):
             return
         self.log("researching a symbol")
