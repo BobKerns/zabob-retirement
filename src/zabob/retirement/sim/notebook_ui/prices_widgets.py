@@ -105,8 +105,9 @@ def price_check_widget(source: ScenarioConnection, **_) -> widgets.VBox:
 def symbol_table_view(source: ScenarioConnection) -> pd.DataFrame:
     """``symbols.symbol_table`` for the data repo, shaped for display: name,
     latest allocation (with a count of earlier sets), stored prices (``-`` for
-    CASH and CD, which need none), latest price and date, and the lots holding
-    it in every scenario, one per line."""
+    CASH and CD, which need none), latest price and date, its schedule (what
+    the background builder does with it on its own, as ``sim symbol list``
+    shows it, #862), and the lots holding it in every scenario, one per line."""
     frame = symbols.symbol_table(source.data_dir)
     rows = []
     for r in named_rows(frame, index=False):
@@ -122,9 +123,9 @@ def symbol_table_view(source: ScenarioConnection) -> pd.DataFrame:
         rows.append({
             "symbol": r.symbol, "name": r.name, "allocation": allocation, "prices": count,
             "latest_price": r.latest_price, "latest_date": r.latest_date,
-            "held_by": "\n".join(r.held_by),
+            "schedule": r.schedule or "-", "held_by": "\n".join(r.held_by),
         })
-    columns = ["symbol", "name", "allocation", "prices", "latest_price", "latest_date", "held_by"]
+    columns = ["symbol", "name", "allocation", "prices", "latest_price", "latest_date", "schedule", "held_by"]
     return pd.DataFrame(rows, columns=columns).set_index("symbol")
 
 
@@ -132,16 +133,21 @@ def _red_none(value: object) -> str:
     return "color: #c0392b" if isinstance(value, str) and value.startswith("none") else ""
 
 
+def _dim_default(value: object) -> str:
+    return "color: #888888" if value == symbols.SCHEDULE_DEFAULT else ""
+
+
 def symbol_table_widget(source: ScenarioConnection, **_) -> widgets.VBox:
     """``sim symbol list`` as a table. A missing allocation or price is red,
-    as in the terminal."""
+    and the default schedule dim, as in the terminal."""
     frame = symbol_table_view(source)
     out = widgets.Output()
     with out:
         if frame.empty:
             display(StyledMarkdown("_no symbols in securities.csv, allocations.csv, prices/ or any lot_"))
         else:
-            styled = frame.style.map(_red_none, subset=["allocation", "prices"]).set_properties(
+            styled = frame.style.map(_red_none, subset=["allocation", "prices"]).map(
+                _dim_default, subset=["schedule"]).set_properties(
                 subset=["held_by"], **{"white-space": "pre-wrap"})
             display(styled)
     return widgets.VBox([out])

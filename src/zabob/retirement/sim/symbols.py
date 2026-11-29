@@ -22,14 +22,16 @@ import pandas as pd
 
 from zabob.retirement.sim import registries, units
 from zabob.retirement.sim.asset_classes import is_lot_key
-from zabob.retirement.sim.prices import NO_PRICE_SYMBOLS, known_symbols, no_auto_symbols, no_fetch_symbols, price_files
+from zabob.retirement.sim.prices import (
+    NO_PRICE_SYMBOLS, known_symbols, no_auto_symbols, no_fetch_symbols, no_research_symbols, price_files,
+)
 from zabob.retirement.sim.dates import month_end_iso
 from zabob.retirement.sim.loader import _validate_allocations, _validate_securities
 
 __all__ = [
     "DeletePlan", "SymbolAdded", "SymbolEdited", "add_symbol", "allocation_sets", "clear_no_auto_for_new_lots",
     "delete_symbol", "edit_symbol", "lot_holders", "marked_lines", "name_and_mark",
-    "fetch_text", "has_weights", "holders", "latest_set", "leftovers", "no_fetch_symbols",
+    "fetch_text", "has_weights", "schedule_text", "holders", "latest_set", "leftovers", "no_fetch_symbols",
     "normalize_symbol", "parse_weights", "plan_delete", "require_ticker", "security_name", "symbol_table", "unknown",
     "weights_text",
 ]
@@ -41,6 +43,8 @@ _SECURITY_COLUMNS = ["symbol", "name"]
 NO_FETCH = "no_fetch"
 # #852: optional too; a symbol looked up by hand, kept off the schedules.
 NO_AUTO = "no_auto"
+# #866: optional too; fetched, but left out of the monthly research (its cost).
+NO_RESEARCH = "no_research"
 _ALLOCATION_COLUMNS = ["symbol", "as_of", "asset_class", "weight"]
 # A file to write: its path, header and rows (see _write_all).
 type _Write = tuple[Path, list[str], list[dict[str, str]]]
@@ -152,12 +156,35 @@ def weights_text(as_of: str, classes: list[tuple[str, str]]) -> str:
     return ", ".join(f"{cls} {weight}" for cls, weight in classes) + (f" (as of {as_of})" if as_of else "")
 
 
-def fetch_text(marked: bool, by_hand: bool = False) -> str:
-    """What a symbol's ``no_fetch`` (and ``no_auto``, #852) mark means, for a
-    status line."""
+def fetch_text(marked: bool, by_hand: bool = False, research_off: bool = False) -> str:
+    """What a symbol's ``no_fetch`` (and ``no_auto``, #852, and
+    ``no_research``, #866) mark means, for a status line."""
     if marked:
         return "marked no_fetch"
-    return "marked no_auto: fetched and researched only when named" if by_hand else "fetched and researched"
+    if by_hand:
+        return "marked no_auto: fetched and researched only when named"
+    return "marked no_research: fetched, researched only when named" if research_off else "fetched and researched"
+
+
+# What the background builder does with a symbol on its own (#862): the
+# three marks nest, so each symbol is in exactly one of these (CASH and CD,
+# which need no prices, have none).
+SCHEDULE_DEFAULT = "prices + research"
+SCHEDULE_NO_RESEARCH = "prices only"
+SCHEDULE_NO_AUTO = "on request"
+SCHEDULE_NO_FETCH = "never fetched"
+
+
+def schedule_text(no_fetch: bool, no_auto: bool, no_research: bool) -> str:
+    """A symbol's place on the builder's schedules, from its ``no_fetch``,
+    ``no_auto`` and ``no_research`` marks: ``no_fetch`` rules out
+    everything, ``no_auto`` both schedules, ``no_research`` only the
+    monthly research (#862)."""
+    if no_fetch:
+        return SCHEDULE_NO_FETCH
+    if no_auto:
+        return SCHEDULE_NO_AUTO
+    return SCHEDULE_NO_RESEARCH if no_research else SCHEDULE_DEFAULT
 
 
 def symbol_table(data_dir: Path) -> pd.DataFrame:
@@ -165,10 +192,13 @@ def symbol_table(data_dir: Path) -> pd.DataFrame:
     holders. Columns: ``symbol``, ``name``, ``allocation``, ``allocation_sets``,
     ``prices``, ``latest_price``, ``latest_date`` (the shared ``prices/`` file),
     ``scenario_prices`` (the scenarios with their own), ``held_by``,
-    ``no_fetch`` (#640), ``no_auto`` (#852)."""
+    ``no_fetch`` (#640), ``no_auto`` (#852), ``no_research`` (#866), and
+    ``schedule`` (:func:`schedule_text`; blank for CASH and CD, which no
+    schedule takes, #862)."""
     names = {row["symbol"]: row.get("name", "") for row in _read(data_dir / SECURITIES)[1] if row.get("symbol")}
     marked = no_fetch_symbols(data_dir)
     by_hand = no_auto_symbols(data_dir)
+    research_off = no_research_symbols(data_dir)
     weights = _latest_weights([  # account:lot keys class a lot, not a symbol (#326)
         r for r in _read(data_dir / ALLOCATIONS)[1] if r.get("symbol") and not is_lot_key(r["symbol"])
     ])
@@ -195,10 +225,13 @@ def symbol_table(data_dir: Path) -> pd.DataFrame:
             "prices": count, "latest_price": latest_price, "latest_date": latest_date,
             "scenario_prices": overrides.get(symbol, []),
             "held_by": holders.get(symbol, []), "no_fetch": symbol in marked,
-            "no_auto": symbol in by_hand,
+            "no_auto": symbol in by_hand, "no_research": symbol in research_off,
+            "schedule": "" if symbol in NO_PRICE_SYMBOLS else schedule_text(
+                symbol in marked, symbol in by_hand, symbol in research_off),
         })
     columns = ["symbol", "name", "allocation", "allocation_sets", "prices",
-               "latest_price", "latest_date", "scenario_prices", "held_by", "no_fetch", "no_auto"]
+               "latest_price", "latest_date", "scenario_prices", "held_by", "no_fetch", "no_auto",
+               "no_research", "schedule"]
     return pd.DataFrame(records, columns=columns)
 
 
@@ -302,6 +335,8 @@ class SymbolAdded:
     """``allocations.csv`` rows were written."""
     auto: str | None = None
     """``"cleared"`` or ``"set"`` when the ``no_auto`` mark changed (#852)."""
+    research: str | None = None
+    """``"cleared"`` or ``"set"`` when the ``no_research`` mark changed (#866)."""
     replaced_name: str | None = None
     """The name a look-up wrote, when ``name`` replaced it (#852)."""
 
@@ -334,6 +369,7 @@ def add_symbol(
     data_dir: Path, symbol: str, *, name: str | None = None,
     weights: Mapping[str, str] | None = None, as_of: str | None = None,
     replace: bool = False, no_fetch: bool = False, no_auto: bool | None = None,
+    no_research: bool | None = None,
 ) -> SymbolAdded:
     """Name ``symbol`` in ``securities.csv`` and give it one set of weights in
     ``allocations.csv``. Either may be left out; neither file is touched for
@@ -346,7 +382,8 @@ def add_symbol(
     ``no_auto`` (#852) True marks the row, adding it when absent; False
     clears a mark already there, as ``sim symbol add`` does, putting the
     symbol on the background builder's schedules (Bob); None, for a
-    research writing weights, leaves it as it is."""
+    research writing weights, leaves it as it is. ``no_research`` (#866)
+    True marks the row, False clears the mark, None leaves it as it is."""
     symbol = normalize_symbol(symbol)
     if as_of and not weights:
         raise ValueError("--as-of dates a set of weights; give the weights too")
@@ -354,6 +391,7 @@ def add_symbol(
     path = data_dir / SECURITIES
     existing = next((r for r in _read(path)[1] if r.get("symbol") == symbol), None)
     was_by_hand = existing is not None and (existing.get(NO_AUTO) or "") == "1"
+    was_research_off = existing is not None and (existing.get(NO_RESEARCH) or "") == "1"
     old_name = (existing or {}).get("name") or ""
     replaced = None
     if name and old_name:
@@ -367,7 +405,7 @@ def add_symbol(
     # so, so a research's mark waiting to merge finds it named (#852).
     ensure = no_auto is False and existing is None and bool(unknown(data_dir, {symbol}))
     security = _security_write(data_dir, symbol, name=name or None, no_fetch=True if no_fetch else None,
-                               no_auto=no_auto, ensure=ensure)
+                               no_auto=no_auto, no_research=no_research, ensure=ensure)
     if security is not None:
         writes.append(security)
 
@@ -376,7 +414,10 @@ def add_symbol(
 
     _write_all(writes)
     auto = "set" if no_auto and not was_by_hand else "cleared" if was_by_hand and no_auto is False else None
-    return SymbolAdded(symbol, named=bool(name), weighted=bool(weights), auto=auto, replaced_name=replaced)
+    research = None if no_research is None or no_research == was_research_off else (
+        "set" if no_research else "cleared")
+    return SymbolAdded(symbol, named=bool(name), weighted=bool(weights), auto=auto, research=research,
+                       replaced_name=replaced)
 
 
 def _weights_write(
@@ -503,11 +544,12 @@ def name_and_mark(data_dir: Path, names: Mapping[str, str],
 
 def _security_write(
     data_dir: Path, symbol: str, *, name: str | None, no_fetch: bool | None,
-    no_auto: bool | None = None, ensure: bool = False,
+    no_auto: bool | None = None, no_research: bool | None = None, ensure: bool = False,
 ) -> _Write | None:
-    """``securities.csv`` with ``symbol``'s name, ``no_fetch`` mark (#640) and
-    ``no_auto`` mark (#852) changed (``None`` leaves one as it is), checked as
-    the loader checks it; None when nothing would change."""
+    """``securities.csv`` with ``symbol``'s name, ``no_fetch`` mark (#640),
+    ``no_auto`` mark (#852) and ``no_research`` mark (#866) changed (``None``
+    leaves one as it is), checked as the loader checks it; None when nothing
+    would change."""
     path = data_dir / SECURITIES
     header, rows = _read(path)
     header = header or list(_SECURITY_COLUMNS)
@@ -515,14 +557,14 @@ def _security_write(
         raise ValueError(f"{SECURITIES} has no symbol or name column")
     row = next((r for r in rows if r.get("symbol") == symbol), None)
     if row is None:
-        if not name and not no_fetch and not no_auto and not ensure:
+        if not name and not no_fetch and not no_auto and not no_research and not ensure:
             return None  # an unnamed, fetched symbol needs no row
         row = {"symbol": symbol, "name": ""}
         rows.append(row)
     before = dict(row)
     if name is not None:
         row["name"] = name.strip()
-    for column, mark in ((NO_FETCH, no_fetch), (NO_AUTO, no_auto)):
+    for column, mark in ((NO_FETCH, no_fetch), (NO_AUTO, no_auto), (NO_RESEARCH, no_research)):
         if mark is None:
             continue
         if mark and column not in header:
@@ -555,9 +597,10 @@ class SymbolEdited:
 def edit_symbol(
     data_dir: Path, symbol: str, *, name: str | None = None, no_fetch: bool | None = None,
     weights: Mapping[str, str] | None = None, as_of: str | None = None, no_auto: bool | None = None,
+    no_research: bool | None = None,
 ) -> SymbolEdited:
     """Change ``symbol``: its ``securities.csv`` name (``""`` clears it) and
-    ``no_fetch`` mark (#640), and, with ``weights``, a set of weights in
+    ``no_fetch`` (#640) and ``no_research`` (#866) marks, and, with ``weights``, a set of weights in
     ``allocations.csv`` (#191). ``None`` leaves a thing as it is.
 
     With ``as_of``, the set for that month is replaced, or a new dated set is
@@ -570,7 +613,7 @@ def edit_symbol(
         raise ValueError("--as-of dates a set of weights; give the weights too")
     writes: list[_Write] = []
     if (security := _security_write(data_dir, symbol, name=name, no_fetch=no_fetch,
-                                    no_auto=no_auto)) is not None:
+                                    no_auto=no_auto, no_research=no_research)) is not None:
         writes.append(security)
     when, replaced = None, False
     if weights:
