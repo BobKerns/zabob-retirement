@@ -112,6 +112,17 @@ def test_the_oldest_goes_first_and_a_failure_goes_to_the_back(
     assert research_schedule.due_symbols(data, failed, NOW) == ["BBB", "ABCDX"]
 
 
+def test_a_no_research_symbol_is_fetched_but_not_researched(
+    fund_repo: tuple[Path, git.Repo], commit_files: Callable[..., str],
+) -> None:
+    # #866: a research run costs about 150k tokens; the daily fetch costs nothing.
+    data, repo = fund_repo
+    commit_files(repo, {"sim/securities.csv": "symbol,name,no_research\nBBB,B fund,1\n"}, "names")
+    assert "BBB" not in research_schedule.candidates(data)
+    assert "BBB" in prices.fetchable(data, ["BBB"])
+    assert research_schedule.due_symbols(data, {}, NOW) == ["ABCDX"]
+
+
 @pytest.mark.parametrize(("proposed", "changed"), [
     ({"stock_us": "60.4%", "bond": "39.6%"}, False),
     ({"stock_us": "60.5%", "bond": "39.5%"}, False),   # 0.5 points is still unchanged
